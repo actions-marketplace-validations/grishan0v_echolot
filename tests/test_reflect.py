@@ -26,6 +26,7 @@ import pytest  # noqa: E402
 
 from echolot import recorder  # noqa: E402
 from echolot.main import main  # noqa: E402
+from echolot.reflect.render import to_markdown as render_md  # noqa: E402
 from tests.support import check  # noqa: E402
 
 
@@ -102,8 +103,22 @@ def edit(rows, t, cwd, uid, path, old, new):
     rows.append(tool_result(t + 0.5, cwd, uid, "ok"))
 
 
+def scratch(project: Path) -> Path:
+    """Where the transcript's agent keeps files of its own, as it would in
+    /tmp: outside the project, inside the test's temporary directory. A
+    config there is read with its directory's run log, and /tmp would be the
+    machine's (#1189)."""
+    return project.parent / "tmp"
+
+
+def shown(path: Path) -> str:
+    """A path as a signal's row shows it: its end, where the name is."""
+    return str(path)[-80:]
+
+
 def build(root: Path, project: Path) -> Path:
     cwd = str(project)
+    tmp = scratch(project)
     slug = cwd.replace("/", "-")
     pdir = root / slug
     (pdir / SESSION / "subagents").mkdir(parents=True)
@@ -222,9 +237,9 @@ def build(root: Path, project: Path) -> Path:
     # spot: the first glob matches nothing (zsh skips that line, the tool
     # still exits 0 because `echo done` ran), the second runs
     bash(m, 960, cwd, "tu_an_pair",
-         "sed 's/^detectors:/off:/' echolot.yml > /tmp/frames.yml\n"
-         "echolot analyze out/before/*.perfetto-trace -c /tmp/frames.yml && cp .echolot/out/report.json /tmp/before.json\n"
-         "echolot analyze out/after/*.perfetto-trace -c /tmp/frames.yml && cp .echolot/out/report.json /tmp/after.json\n"
+         f"sed 's/^detectors:/off:/' echolot.yml > {tmp}/frames.yml\n"
+         f"echolot analyze out/before/*.perfetto-trace -c {tmp}/frames.yml && cp .echolot/out/report.json {tmp}/before.json\n"
+         f"echolot analyze out/after/*.perfetto-trace -c {tmp}/frames.yml && cp .echolot/out/report.json {tmp}/after.json\n"
          "echo done",
          "(eval):2: no matches found: out/before/*.perfetto-trace\ndone", dt=27.0)
     # a re-record through an MCP shell tool: the metrics json is copied, the
@@ -232,9 +247,9 @@ def build(root: Path, project: Path) -> Path:
     # nothing copies the traces themselves → the baseline is lost
     mcp_shell(m, 970, cwd, "tu_mv_rec",
               'OUT="build/out"\n'
-              'mkdir -p /tmp/base && cp "$OUT/metrics.json" /tmp/base/\n'
+              f'mkdir -p {tmp}/base && cp "$OUT/metrics.json" {tmp}/base/\n'
               'mv "$OUT" "${OUT}_before_fix"\n'
-              "./gradlew :benchmark:connectedBenchmarkAndroidTest > /tmp/run.log 2>&1",
+              f"./gradlew :benchmark:connectedBenchmarkAndroidTest > {tmp}/run.log 2>&1",
               "BUILD SUCCESSFUL", dt=600.0)
     bash(m, 1580, cwd, "tu_an_after", "echolot analyze build/out/*.perfetto-trace -c echolot.yml",
          "# Marker Report", dt=25.0)
@@ -271,8 +286,8 @@ def build(root: Path, project: Path) -> Path:
          "{'fired': 1}")
     bash(s, 215, cwd, "su_help", "echolot names --help", "usage: echolot names …")
     # a config of its own, then analyze against it
-    bash(s, 220, cwd, "su_yml", "cat > /tmp/hunt.yml <<'EOF'\nproject:\n  process: app\nEOF", "")
-    bash(s, 225, cwd, "su_an2", "echolot analyze out/*.perfetto-trace -c /tmp/hunt.yml",
+    bash(s, 220, cwd, "su_yml", f"cat > {tmp}/hunt.yml <<'EOF'\nproject:\n  process: app\nEOF", "")
+    bash(s, 225, cwd, "su_an2", f"echolot analyze out/*.perfetto-trace -c {tmp}/hunt.yml",
          "# Marker Report", dt=25.0)
     # the agent reads a source file whole before instrumenting: what feeds
     # the window, by activity, must show it
@@ -328,6 +343,57 @@ def build(root: Path, project: Path) -> Path:
     return pdir
 
 
+OTHER = "0f0f0f0f-1111-4111-8111-111111111111"   # a session working beside this one
+
+
+def run_log(project: Path) -> None:
+    """The project's run log, as two sessions working in it at once left it.
+
+    Another session's `analyze` failed at the very second this session's
+    started, and its `collect` ran while this one hunted: matched by time,
+    the first gave this session's call its exit code and both were read as
+    this session's runs (#543). One line carries no session id, as an older
+    echolot wrote it, and is matched by time as before.
+
+    And the reports: this session's first `analyze` ran on a window whose
+    end anchor matched nothing, and the last one's report — still on disk,
+    the run's own — says the app drew no frame in it. Both exited 0 (#545).
+    """
+    report = project / ".echolot" / "out" / "report.json"
+    report.parent.mkdir(parents=True)
+    report.write_text(json.dumps({"window": {"duration_ms": 3000, "drawn": {"count": 0}},
+                                  "summary": {"fired_ids": []}}), encoding="utf-8")
+    (project / ".echolot" / "out" / "report.md").write_text("# Marker Report\n" * 40,
+                                                           encoding="utf-8")
+    written = (T0 + timedelta(seconds=1600)).timestamp()
+    os.utime(report, (written, written))
+
+    def line(t, cmd, exit_code=0, ms=1000, session=SESSION, **facts):
+        row = {"ts": (T0 + timedelta(seconds=t)).isoformat(timespec="seconds"),
+               "cmd": cmd, "argv": [cmd], "cwd": str(project), "exit": exit_code,
+               "ms": ms, "version": "0.17.0"}
+        if session:
+            row.update(session=session, agent="claude-code")
+        if facts:
+            row["facts"] = facts
+        return row
+
+    rows = [
+        line(5, "doctor", checks=12, failed=[]),
+        line(120, "analyze", exit_code=3, session=OTHER),
+        line(121, "analyze", ms=25000, start_anchor_matches=1, end_anchor_matches=0,
+             window_ms=41000, drawn=320, report=str(report)),
+        line(170, "doctor", session=None, checks=12, failed=[]),
+        line(500, "collect", ms=60000, session=OTHER),
+        line(1581, "analyze", ms=25000, start_anchor_matches=1, end_anchor_matches=1,
+             window_ms=3000, report=str(report)),
+    ]
+    rows[1]["error"] = "another session's analyze failed"
+    log = project / recorder.LOG_FILE
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+
 @pytest.fixture(scope="module")
 def reflected(tmp_path_factory):
     """One transcript, one reflect run, one report — read by every check below."""
@@ -340,12 +406,13 @@ def reflected(tmp_path_factory):
     (project / "app/src/main/kotlin/Foo.kt").write_text(
         "class Foo {\n    fun load() {}\n}\n", encoding="utf-8")
     (project / "echolot.yml").write_text(
-        "project:\n  process: app\n  source_root: app/src/main/kotlin\n"
+        "project:\n  process: app\n"
         "scenario:\n  name: checkout\n"
         "loop:\n  max_rounds: 3\n"
         "instrumentation:\n  allowed: [\"app/src/main\"]\n  temp_prefix: AGENTTMP_\n",
         encoding="utf-8")
     transcripts = build(root / "projects", project)
+    run_log(project)
 
     here = os.getcwd()
     os.chdir(project)
@@ -357,6 +424,8 @@ def reflected(tmp_path_factory):
                 contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             mp.delenv("ECHOLOT_NO_RECORD", raising=False)
+            for var, _host in recorder._SESSION_ENV:
+                mp.delenv(var, raising=False)
             code = main(["reflect", "--last", "--transcripts", str(transcripts),
                          "--project", str(project)])
     finally:
@@ -370,7 +439,7 @@ def reflected(tmp_path_factory):
 
 def test_the_reader_found_every_planted_event(reflected):
     """Transcript in, normalised session out, with nothing lost on the way."""
-    report, _ = reflected
+    report, project = reflected
     src = report["source"]
     expect(src["model"] == "claude-fable-5", "model read from assistant rows")
     expect(src["agent_version"] == "2.1.0", "agent version read")
@@ -392,7 +461,7 @@ def test_the_reader_found_every_planted_event(reflected):
     expect(doc["argv"] == "", f"redirect stripped from argv: {doc['argv']!r}")
     # one Bash line, two invocations: the skipped one has no exit and no
     # duration, the one that ran keeps the line's numbers and says it shares
-    pair = [c for c in calls if c["config"] == "/tmp/frames.yml"]
+    pair = [c for c in calls if c["config"] == f"{scratch(project)}/frames.yml"]
     expect(len(pair) == 2 and all(c["shared"] == 2 for c in pair), f"pair of analyze calls: {pair}")
     skipped = [c for c in pair if not c["ran"]]
     ran = [c for c in pair if c["ran"]]
@@ -433,9 +502,10 @@ def test_the_reader_found_every_planted_event(reflected):
 
 def test_every_planted_signal_fired(reflected):
     """Each signal must fire exactly where the transcript plants its cause."""
-    report, _ = reflected
+    report, project = reflected
     sig = {x["id"]: x for x in report["signals"]}
     h = report["hunts"][0]
+    frames, hunt = shown(scratch(project) / "frames.yml"), shown(scratch(project) / "hunt.yml")
 
     expect(sig.get("doctor_first", {}).get("severity") == "ok", "doctor_first ok")
     expect(sig.get("trace_opened_directly", {}).get("severity") == "ok",
@@ -466,7 +536,7 @@ def test_every_planted_signal_fired(reflected):
            f"shell edits seen per file, the labelled grep read as clean: {inst}")
     expect(inst["cleanup_grep_after_last_edit"] == 1,
            f"`echolot names | grep` is not a cleanup grep: {inst}")
-    expect(inst["tree"] == {"checked": True, "files": []}, f"the tree was read: {inst['tree']}")
+    expect(inst["tree"]["checked"] and inst["tree"]["files"] == [], f"the tree was read: {inst['tree']}")
     x = sig.get("edits_outside_allowed")
     expect(x and x["severity"] == "warn" and len(x["rows"]) == 2 and
            all("Bench.kt" in r["file"] for r in x["rows"]), f"edits outside allowed: {x}")
@@ -474,15 +544,15 @@ def test_every_planted_signal_fired(reflected):
     expect(x and x["severity"] == "warn" and x["rows"][0]["file"].endswith("Bar.kt"),
            f"unprefixed tracing call: {x}")
     x = sig.get("config_bypassed")
-    expect(x and x["severity"] == "warn" and any(r["config"] == "/tmp/hunt.yml" for r in x["rows"]),
+    expect(x and x["severity"] == "warn" and any(r["config"] == hunt for r in x["rows"]),
            f"config bypassed: {x}")
     rows = x["rows"] if x else []
     # the heredoc and the sed redirect are reported by the yaml path, not by
     # the first hundred characters of the command
     expect(sorted(r["config"] for r in rows if r["sub"] == "Bash redirect")
-           == ["/tmp/frames.yml", "/tmp/hunt.yml"], f"configs written from Bash: {rows}")
+           == sorted([frames, hunt]), f"configs written from Bash: {rows}")
     # the analyze that zsh skipped did not run on anything: one row, not two
-    expect(sum(1 for r in rows if r["sub"] == "analyze" and r["config"] == "/tmp/frames.yml") == 1,
+    expect(sum(1 for r in rows if r["sub"] == "analyze" and r["config"] == frames) == 1,
            f"skipped analyze not counted as a bypass: {rows}")
     x = sig.get("report_sliced_by_hand")
     expect(x and len(x["rows"]) == 3, f"report sliced by hand three times: {x}")
@@ -508,12 +578,15 @@ def test_every_planted_signal_fired(reflected):
         expect(all("12:27:00" not in r["ts"] for r in x["rows"]),
                f"a copied-out baseline is not a loss: {x['rows']}")
     x = sig.get("echolot_failures")
-    expect(x and x["severity"] == "info" and x["rows"][0]["where"] == "shell",
+    # "shell (no run recorded)": the run log is there and holds no line for
+    # it, which says the same thing twice
+    expect(x and x["severity"] == "info" and x["rows"][0]["where"].startswith("shell"),
            f"shell failure classified: {x}")
     # the skipped analyze is a shell failure too, even though the Bash tool
-    # itself reported success
+    # itself reported success — and the analyze another session failed at
+    # the same second is no failure of this one
     expect(x and len(x["rows"]) == 2 and x["rows"][1]["sub"] == "analyze"
-           and x["rows"][1]["where"] == "shell" and x["rows"][1]["exit"] is None,
+           and x["rows"][1]["where"].startswith("shell") and x["rows"][1]["exit"] is None,
            f"glob miss classified as shell failure: {x}")
     x = sig.get("retries")
     expect(x and x["rows"][0]["sub"] == "calibrate", f"calibrate retry: {x}")
@@ -551,11 +624,55 @@ def test_every_planted_signal_fired(reflected):
            f"shell-written thresholds after calibrate: {x}")
     expect(any(m["label"] == "shell wrote echolot.yml" for m in report["timeline"]),
            "config write from the shell is a milestone")
-    # the /tmp/hunt.yml analyze came after echolot.yml was written: a bypass,
+    # the hunt.yml analyze came after echolot.yml was written: a bypass,
     # not a setup draft
     x = sig.get("config_bypassed")
     expect(x and all(r.get("phase") == "after setup" for r in x["rows"]),
            f"config bypass phase: {x}")
+
+
+def test_a_session_working_beside_this_one_is_not_read_as_this_one(reflected):
+    """Two sessions in one checkout, one run log, the same seconds (#543)."""
+    report, _ = reflected
+    runs = report["runs_recorded"]
+    expect(all(r.get("session") in (SESSION, None) for r in runs),
+           f"no line of the other session is among this one's runs: {runs}")
+    expect(report["runs_by"] == {"by_session": 3, "by_time": 1, "other_sessions": 2},
+           f"three by id, the old line by time, two of the other session left out: "
+           f"{report['runs_by']}")
+    first = next(c for c in report["echolot_calls"]
+                 if c["sub"] == "analyze" and c["ts"].endswith("12:02:00.000Z"))
+    expect((first["recorded"] or {}).get("session") == SESSION and first["exit"] == 0,
+           f"the call took its own line, not the other session's failure a second "
+           f"nearer: {first['recorded']}")
+    doctor = next(c for c in report["echolot_calls"]
+                  if c["sub"] == "doctor" and c["agent"] != "main")
+    expect(doctor["recorded"] and "session" not in doctor["recorded"],
+           f"a line without an id is still matched by time: {doctor['recorded']}")
+
+
+def test_a_report_that_was_not_the_scenario_raises_a_signal(reflected):
+    """An `analyze` that exited 0 on a window that was not the scenario's (#545)."""
+    report, _ = reflected
+    sig = {x["id"]: x for x in report["signals"]}
+    x = sig.get("report_not_the_scenario")
+    expect(x and x["severity"] == "warn" and len(x["rows"]) == 2,
+           f"two analyze runs: the whole-trace window, the round with no frame: {x}")
+    if not x or len(x["rows"]) != 2:
+        return
+    anchor, dead = x["rows"]
+    expect("end anchor matched nothing" in anchor["said"] and anchor["round"] == "0m10s"
+           and "read back 1×" in anchor["seen"],
+           f"read off the run's line; the agent cut the report up and went on: {anchor}")
+    expect("drew no frame" in dead["said"] and dead["report"].startswith("this run's")
+           and dead["seen"].startswith("printed "),
+           f"read off the report, which is still the run's own: {dead}")
+    reps = [r for r in report["reports"] if r["agent"] == "main" and r["recorded"]]
+    expect([r["on_disk"] for r in reps] == ["a later run's", "this run's"],
+           f"the first run's report was written over and is not read for it: {reps}")
+    md = render_md(report)
+    expect("## Reports the session built" in md and "carry this session's id" in md,
+           "the page shows the reports and how the runs were told apart")
 
 
 def test_the_signals_with_nothing_planted_stayed_quiet(reflected):
@@ -576,22 +693,25 @@ def test_the_signals_with_nothing_planted_stayed_quiet(reflected):
 
 
 def test_allowed_roots_are_globs_and_the_tree_is_read(tmp_path):
-    """`domain/*/src/main` covers `domain/base/src/main/…`, and the tree says what is there."""
+    """`domain/*/src/main` covers `domain/base/src/main/…`, and the tree says
+    what is there — all of it, `allowed` or not (#838)."""
+    from echolot.mark import Markers
     from echolot.reflect import facts
-    expect(facts._under_any("domain/base/src/main/java/X.kt", ["domain/*/src/main"]),
-           "a glob segment matches a module")
-    expect(facts._under_any("app/src/main/kotlin/X.kt", ["app/src/main"]), "a plain root still works")
-    expect(not facts._under_any("benchmark/src/main/java/B.kt", ["domain/*/src/main", "app/src/main"]),
-           "outside stays outside")
+    m = Markers(tmp_path, allowed=["domain/*/src/main", "app/src/main"])
+    expect(m.allowed("domain/base/src/main/java/X.kt"), "a glob segment matches a module")
+    expect(m.allowed("app/src/main/kotlin/X.kt"), "a plain root still works")
+    expect(not m.allowed("benchmark/src/main/java/B.kt"), "outside stays outside")
     src = tmp_path / "feature/x/src/main/kotlin"
     src.mkdir(parents=True)
     (src / "A.kt").write_text('fun a() { trace("AGENTTMP_a") {} }\n', encoding="utf-8")
     (src / "B.kt").write_text("fun b() {}\n", encoding="utf-8")
     got = facts.tree_check(tmp_path, "AGENTTMP_", ["feature/*/src/main"])
-    expect(got == {"checked": True, "files": ["feature/x/src/main/kotlin/A.kt"]},
+    expect(got["checked"] and got["files"] == ["feature/x/src/main/kotlin/A.kt"] and not got["outside"],
            f"the file that carries the prefix is named: {got}")
-    expect(facts.tree_check(tmp_path, "AGENTTMP_", ["app/src/main"]) == {"checked": True, "files": []},
-           "outside the allowed roots nothing is read")
+    got = facts.tree_check(tmp_path, "AGENTTMP_", ["app/src/main"])
+    expect(got["files"] == ["feature/x/src/main/kotlin/A.kt"]
+           and got["outside"] == ["feature/x/src/main/kotlin/A.kt"],
+           f"outside the allowed roots it is read too, and said to be outside: {got}")
     expect(facts.tree_check(None, "AGENTTMP_", []) == {"checked": False, "files": []},
            "no project, no check — and it says so")
 
@@ -666,3 +786,284 @@ def test_the_same_transcript_in_the_tools_own_checkout_is_not_judged_as_a_hunt(
     fired = {s["id"] for s in report["signals"] if s["severity"] != "skip"}
     expect("trace_opened_directly" not in fired,
            "no warning about a rule that does not apply")
+
+
+# ---------------------------------------------------------------------------
+# The shapes behind the false warnings (#547)
+#
+# On one day's three sessions, three of reflect's eight warnings were right,
+# and the most frequent were the false ones: `doctor_first` three times, all
+# false, `trace_opened_directly` twice, one false, `conclusion_shape` once,
+# false. Each cause was fixed on its own (#529, #540, #541, #542, #544), and
+# each with a test of its own piece — none of them through the transcript a
+# real session leaves, read the way `reflect` reads it. This is that session:
+# every shape planted once, beside the one shape among them that is a real
+# warning, and a verdict for every signal.
+
+SHAPES = "fedcba98-2222-4222-8222-222222222222"
+SHAPES_AGENT = "b2c3d4e5f6a7b8c9d"
+SHAPES_T = 3 * 3600     # three hours after the first session, the same day
+SHAPES_BRIEF = ("Investigation #3. Traces: .echolot/traces/cold_000.perfetto-trace. "
+                "Regressed: cold start 640 ms, it was 410 ms. After: commit 1a2b3c. "
+                "Return Place / Evidence / Mechanism / Suggestion / Confidence / "
+                "Ruled out / Also measured / Cleanup.")
+SHAPES_CONCLUSION = ("Place: Store.kt:40\nEvidence: main_thread_block 212 ms\n"
+                     "Mechanism: a sync read on the main thread (inferred)\n"
+                     "Suggestion: move the read off the main thread\n"
+                     "Confidence: medium — one round of markers\n"
+                     "Ruled out: gc_pressure, 8 ms\nAlso measured: AGENTTMP_read 41 ms\n"
+                     "Cleanup: temporary instrumentation removed")
+
+
+def batch(rows, t, cwd, uid, commands, output, dt=1.0):
+    """Several shell commands in one call of a batch MCP tool (#542)."""
+    MSG[0] += 1
+    rows.append(assistant(t, cwd, [tool_use(
+        uid, "mcp__plugin_context-mode_context-mode__ctx_batch_execute",
+        {"commands": [{"label": c.split()[1], "command": c} for c in commands]})]))
+    rows.append(tool_result(t + dt, cwd, uid, output))
+
+
+def build_shapes(root: Path, project: Path) -> Path:
+    """A hunt whose every shape once raised a warning it did not deserve."""
+    cwd = str(project)
+    pdir = root / cwd.replace("/", "-")
+    (pdir / SHAPES / "subagents").mkdir(parents=True, exist_ok=True)
+
+    def at(t: float) -> float:
+        return SHAPES_T + t
+
+    def own(rows: list[dict]) -> list[dict]:
+        for r in rows:
+            r["sessionId"] = SHAPES
+        return rows
+
+    m: list[dict] = []
+    m.append(user_text(at(0), cwd, "<command-message>echolot-hunt</command-message>\n"
+                                    "<command-name>/echolot-hunt</command-name>"))
+    # Text handed to another command, not a call: the repository's name in
+    # `gh -R`, a next step said by `echo` (#529).
+    bash(m, at(5), cwd, "sh_gh", "gh issue view 12 -R owner/echolot --json title,body",
+         '{"title": "cold start"}')
+    bash(m, at(7), cwd, "sh_echo", 'echo "next: echolot collect -n 3 --hunt 3"',
+         "next: echolot collect -n 3 --hunt 3")
+    # The host refused the first Agent call, quoting the brief back — with
+    # the eight fields in it. No run of the subagent, and no conclusion
+    # (#541).
+    MSG[0] += 1
+    m.append(assistant(at(10), cwd, [tool_use("sh_refused", "Agent", {
+        "subagent_type": "perf-hunter", "description": "Find the cause",
+        "prompt": SHAPES_BRIEF})]))
+    m.append(tool_result(at(11), cwd, "sh_refused",
+                         "A hook changed this call's input after auto mode reviewed it. "
+                         f"Input was: {SHAPES_BRIEF}", is_error=True))
+    # The second one ran, in the background, and hands its answer back
+    # through SubagentHandback; the main context hears "not reported yet"
+    # twice in the meantime (#540).
+    MSG[0] += 1
+    m.append(assistant(at(15), cwd, [tool_use("sh_agent", "Agent", {
+        "subagent_type": "perf-hunter", "description": "Find the cause",
+        "prompt": SHAPES_BRIEF})]))
+    m.append(tool_result(at(16), cwd, "sh_agent", "Async agent launched", tur={
+        "isAsync": True, "status": "async_launched", "agentId": SHAPES_AGENT}))
+    for t in (600, 1200):
+        m.append(user_text(at(t), cwd,
+                 f"<task-notification>\n<task-id>{SHAPES_AGENT}</task-id>\n"
+                 f"<result>This agent has not reported yet: it is waiting on its own "
+                 f"background work and will deliver its report through "
+                 f"SubagentHandback when that finishes.</result>\n</task-notification>"))
+    # A listing of the traces is no opening of one.
+    bash(m, at(1700), cwd, "sh_ls", "ls -la .echolot/traces/*.perfetto-trace",
+         "-rw-r--r--  1 user  staff  41943040 cold_000.perfetto-trace")
+    # And the one real warning: a script written through a heredoc, then run
+    # on a trace (#529). Its queries say what the agent went looking for.
+    bash(m, at(1710), cwd, "sh_script",
+         "cat > verify.py <<'EOF'\n"
+         "import sys\nfrom perfetto.trace_processor import TraceProcessor\n"
+         "tp = TraceProcessor(trace=sys.argv[1])\n"
+         "# the numbers from the report, checked\n"
+         "rows = tp.query(\"select s.ts, s.dur from slice s join thread_track t "
+         "on s.track_id = t.id where s.name = 'inflate'\")\n"
+         "waits = tp.query('''SELECT state, dur FROM thread_state WHERE utid = 1''')\n"
+         "EOF", "")
+    bash(m, at(1715), cwd, "sh_run", "python3 -I verify.py .echolot/traces/cold_000.perfetto-trace",
+         "inflate 212 ms", dt=8.0)
+    MSG[0] += 1
+    m.append(assistant(at(1740), cwd, [{"type": "text", "text":
+             "Done: the read in Store.kt:40 runs on the main thread; the hunter's "
+             "answer is above."}]))
+    (pdir / f"{SHAPES}.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in own(m)) + "\n", encoding="utf-8")
+
+    s: list[dict] = []
+    s.append(user_text(at(17), cwd, SHAPES_BRIEF))
+    bash(s, at(20), cwd, "sb_guide", "echolot guide loop", "# The loop\n…")
+    # A batch tool's commands, each a call of its own (#542): two help
+    # lookups before the first use of either command, then a round.
+    batch(s, at(30), cwd, "sb_help",
+          ["echolot mark --help", "echolot anr --help"], "usage: echolot mark …")
+    batch(s, at(40), cwd, "sb_round",
+          ["echolot mark --apply", "echolot collect -n 3 --hunt 3",
+           "echolot analyze .echolot/traces/*.perfetto-trace --hunt 3"],
+          "markers placed\n3 runs recorded\n# Marker Report", dt=330.0)
+    MSG[0] += 1
+    s.append(assistant(at(1500), cwd, [{"type": "text", "text":
+             "Waiting for the build to finish before the next round."}]))
+    MSG[0] += 1
+    s.append(assistant(at(1560), cwd, [tool_use("sb_back", "SubagentHandback",
+                                                {"message": SHAPES_CONCLUSION})]))
+    (pdir / SHAPES / "subagents" / f"agent-{SHAPES_AGENT}.jsonl").write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in own(s)) + "\n", encoding="utf-8")
+    return pdir
+
+
+def shapes_log(project: Path) -> None:
+    """The run log the hunt left: no doctor of its own, but one that passed
+    twenty minutes before its first analyze, in a session of the person's
+    (#544); its round, filed under investigation 3 and carrying its id."""
+    def line(t, cmd, session=SHAPES, ms=1000, **facts):
+        row = {"ts": (T0 + timedelta(seconds=SHAPES_T + t)).isoformat(timespec="seconds"),
+               "cmd": cmd, "argv": [cmd], "cwd": str(project), "exit": 0, "ms": ms,
+               "version": "0.17.0"}
+        if session:
+            row.update(session=session, agent="claude-code")
+        if facts:
+            row["facts"] = facts
+        return row
+
+    log = project / recorder.LOG_FILE
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as f:
+        for row in (line(40 - 20 * 60, "doctor", session=OTHER, checks=12, failed=[]),
+                    line(40, "mark"),
+                    line(41, "collect", ms=300000, inside=3),
+                    line(341, "analyze", ms=25000, inside=3, start_anchor_matches=1,
+                         end_anchor_matches=1, window_ms=640)):
+            f.write(json.dumps(row) + "\n")
+
+
+# What every signal says about each session, `None` for silence. A signal
+# added to SIGNALS without its verdict here fails the test below: a new
+# signal, or a change to one, lands with its case (#547).
+VERDICTS = {
+    "entry_fumbling": "info", "agent_prompt_gaps": "info", "doctor_first": "ok",
+    "trace_opened_directly": "ok", "loop_in_main_context": "ok", "guides_in_main": "ok",
+    "rounds_over_max": "ok", "instrumentation_prefix": "warn", "edits_outside_allowed": "warn",
+    "cleanup_balance": "ok", "conclusion_shape": "ok", "config_bypassed": "warn",
+    "thresholds_by_hand": "info", "confirmed_changed": None, "baseline_lost": "warn",
+    "report_sliced_by_hand": "info", "help_lookups": "info", "bypass_tools": "info",
+    "agent_reported_bugs": "info", "echolot_failures": "info", "report_not_the_scenario": "warn",
+    "retries": "info", "env_friction": "info", "code_read_by_hand": "warn", "long_gaps": "info",
+    "context_hogs": None, "hook_refused": None,
+}
+SHAPES_VERDICTS = {
+    "entry_fumbling": None, "agent_prompt_gaps": None,
+    # A passing doctor in the run log twenty minutes before: #544.
+    "doctor_first": "ok",
+    # The script run on the trace, and nothing else — not `ls`: #529.
+    "trace_opened_directly": "warn",
+    "loop_in_main_context": "ok", "guides_in_main": "ok", "rounds_over_max": "ok",
+    "instrumentation_prefix": None, "edits_outside_allowed": None, "cleanup_balance": None,
+    # The answer through SubagentHandback, not the quoted brief: #540, #541.
+    "conclusion_shape": "ok",
+    "config_bypassed": None, "thresholds_by_hand": None, "confirmed_changed": None,
+    "baseline_lost": None, "report_sliced_by_hand": None,
+    # The batch's two help lookups: #542.
+    "help_lookups": "info",
+    "bypass_tools": None, "agent_reported_bugs": None, "echolot_failures": None,
+    "report_not_the_scenario": None, "retries": None,
+    # The refused Agent call is the host's friction, not a run: #541.
+    "env_friction": "info",
+    "code_read_by_hand": None, "long_gaps": "info", "context_hogs": None,
+    # No hook ran in it: a session from before the hook (#1064).
+    "hook_refused": None,
+}
+
+
+@pytest.fixture(scope="module")
+def shapes(tmp_path_factory):
+    """The session of shapes beside the first one, read by `--session`."""
+    root = tmp_path_factory.mktemp("shapes")
+    project = root / "app-project"
+    (project / "app/src/main/kotlin").mkdir(parents=True)
+    (project / "app/src/main/kotlin/Store.kt").write_text("class Store\n", encoding="utf-8")
+    (project / "echolot.yml").write_text(
+        "project:\n  process: app\n"
+        "scenario:\n  name: cold\n"
+        "instrumentation:\n  allowed: [\"app/src/main\"]\n  temp_prefix: AGENTTMP_\n",
+        encoding="utf-8")
+    transcripts = build_shapes(root / "projects", project)
+    shapes_log(project)
+    here = os.getcwd()
+    os.chdir(project)
+    try:
+        with pytest.MonkeyPatch.context() as mp, \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for var, _host in recorder._SESSION_ENV:
+                mp.delenv(var, raising=False)
+            code = main(["reflect", "--session", SHAPES[:8], "--transcripts", str(transcripts),
+                         "--project", str(project)])
+    finally:
+        os.chdir(here)
+    check("reflect exits 0 on the shapes", code == 0, f"exit {code}")
+    return json.loads((project / ".echolot" / "reflect" / f"{SHAPES[:8]}.json")
+                      .read_text(encoding="utf-8"))
+
+
+def test_every_signal_has_a_verdict_on_both_sessions():
+    """A signal is added with what it says about the planted sessions."""
+    from echolot.reflect import signals
+    names = {d.__name__ for d in signals.SIGNALS}
+    check("every signal has a verdict on the first session", set(VERDICTS) == names,
+          sorted(names ^ set(VERDICTS)))
+    check("and on the session of shapes", set(SHAPES_VERDICTS) == names,
+          sorted(names ^ set(SHAPES_VERDICTS)))
+
+
+def _verdicts(report: dict) -> dict:
+    sig = {x["id"]: x["severity"] for x in report["signals"]}
+    return {name: sig.get(name) for name in VERDICTS}
+
+
+def test_every_signal_says_what_it_should_on_the_first_session(reflected):
+    report, _ = reflected
+    got = _verdicts(report)
+    wrong = {k: (got[k], v) for k, v in VERDICTS.items() if got[k] != v}
+    check("each signal's verdict, warn to silence, is the one planted", not wrong,
+          f"(got, expected): {wrong}")
+
+
+def test_the_shapes_behind_the_false_warnings_read_as_what_they_are(shapes):
+    got = _verdicts(shapes)
+    wrong = {k: (got[k], v) for k, v in SHAPES_VERDICTS.items() if got[k] != v}
+    check("each signal's verdict on the shapes is the one planted", not wrong,
+          f"(got, expected): {wrong}")
+    sig = {x["id"]: x for x in shapes["signals"]}
+    calls = shapes["echolot_calls"]
+    check("`gh -R owner/echolot` and an echo are no calls; each command of a batch is one",
+          sorted(c["sub"] for c in calls)
+          == ["analyze", "anr", "collect", "guide", "mark", "mark"],
+          [c["command"][:60] for c in calls])
+    analyze = next(c for c in calls if c["sub"] == "analyze")
+    check("the batch's analyze took its own line of the log",
+          (analyze["recorded"] or {}).get("session") == SHAPES, analyze["recorded"])
+    check("one subagent, the one that ran: the refused call is none",
+          [h["id"] for h in shapes["hunts"]] == [SHAPES_AGENT], shapes["hunts"])
+    check("its answer is the hand-back, every field in it",
+          all(shapes["hunts"][0]["conclusion_fields"].values())
+          and shapes["hunts"][0]["confidence"] == "medium — one round of markers",
+          shapes["hunts"][0]["conclusion_fields"])
+    check("the doctor is the person's, twenty minutes before",
+          "20 min" in sig["doctor_first"]["title"], sig["doctor_first"]["title"])
+    opened = sig["trace_opened_directly"]
+    check("the script run on the trace is the one row; the listing is none",
+          [r["how"] for r in opened["rows"]] == ["ran verify.py, written to open the trace"],
+          opened["rows"])
+    check("and the advice names what its queries read",
+          "`slice`, `thread_track`, `thread_state`" in opened["hint"], opened["hint"])
+    kinds = {r["kind"] for r in sig["env_friction"]["rows"]}
+    check("the refusal is the host's friction", "hook redirected the call" in kinds, kinds)
+    check("the help advice names both lookups, before the first use, and the flag mark then took",
+          "`mark --help` (then ran with `--apply`)" in sig["help_lookups"]["hint"]
+          and "`anr --help`" in sig["help_lookups"]["hint"], sig["help_lookups"]["hint"])

@@ -5,10 +5,32 @@
 --       millisecond, the rest being the library's composables under it. So it
 --       is counted here with what it calls, down to the next composable of the
 --       app's own
--- @param: min_self_ms = 8
--- @param: name_glob = * ([A-Za-z]*.kt:[0-9]*)
+-- @needs: composable_names
+-- @param: min_self_ms = 8 ms — the composition time a composable of the
+--       app's own has to hold, as self_ms below, to be a row
+-- @param: name_glob = * ([A-Za-z]*.kt:[0-9]*) — GLOB over slice names: a
+--       composable call as runtime-tracing names it, `Name (File.kt:line)`
+-- @fires: self_ms >= {{min_self_ms}}
 -- @calibrate: min_self_ms = top10(self_ms) * 1.5
 -- @identity: location
+-- @calls: count
+-- @column: location — the composable, as runtime-tracing names it: its
+--       qualified name and the file and line it is declared at
+-- @column: count — its calls in the window; not recompositions, since seven
+--       calls can be seven icons
+-- @column: total_ms — its calls end to end, the app's own composables nested
+--       in them included
+-- @column: self_ms — bends the contract: its calls less the app's own
+--       composables nested in them, the library's composables under it
+--       counted in. Adds up across the rows without counting a moment twice
+-- @column: max_ms — its longest call
+-- @column: detail — what composed the calls, with how many each: `in a first
+--       composition`, `in a frame` (a recomposition), `during measure` (a
+--       lazy list composing its items), `elsewhere`
+-- @plain_title: Parts of the screen that take long to build
+-- @plain_why: When a screen is built, some of its parts can take much longer
+--       than the rest. This shows which of the app's own parts take the time.
+-- @plain_clean: None of the app's own screen parts took long to build.
 --
 -- `androidx.compose.runtime:runtime-tracing` names every composable call, on
 -- the main thread, `fully.qualified.Name (File.kt:line)`. The mask wants a
@@ -26,14 +48,17 @@
 -- composables nested in them, the library's staying in. On that start the
 -- navigation host held 29 ms of its 42, an icon painter called seven times
 -- 19 ms. Like self time, it adds up across the rows without counting
--- anything twice. `total_ms` is the calls end to end, the nested ones
--- included, and `max_ms` the longest call.
+-- anything twice. The other columns keep their meaning; the `@column` lines
+-- above say each.
 --
 -- Which composables are the app's own is the checkout's to say, and the
 -- trace's names do not: `_compose_own` is filled before the detectors run,
 -- from the project's package and the files the config's directory holds
 -- (`place.own_composables`). A trace without runtime-tracing has no
--- composable in it, and this detector says nothing.
+-- composable in it, and this detector says nothing. Its `@needs` says why:
+-- the names were not switched on, or, when the app's process wrote none of
+-- the Compose runtime's own sections, that the app composed nothing and the
+-- check does not apply (#1309, needs.py).
 --
 -- `detail` says what composed the calls, read off the parent of the
 -- `Compose:recompose` around each:
@@ -51,28 +76,57 @@
 -- A count alone cannot tell recomposing from composing many: seven calls of
 -- the icon painter were seven icons.
 
+-- The calls, each with the nearest call of the app's own around it and the
+-- nearest pass, are written down once as this detector's own table: both
+-- the rows below and the time they stand for (`@intervals`) are read from
+-- it (#490).
+--
+-- From Compose 1.13 the names come another way, and the pass is not their
+-- ancestor any more. `runtime-tracing` 1.13 writes them through Tracing 2.0
+-- into a trace of the app's own, flushed beside the system's and opened with
+-- it as one `.zip`. Its track asks not to be merged with the system's
+-- (`disallow_merging_with_system_tracks`), so trace_processor keeps two
+-- tracks on the one main thread: the composables on one, the runtime's
+-- `Compose:recompose` on the other. The times still nest. On a real app's
+-- recording every call, 2237 of 2237, was `elsewhere`, because
+-- `ancestor_slice` never crosses to the other track (#1382). So a call with
+-- no pass among its ancestors takes the innermost pass on its thread whose
+-- span holds it: the latest to start, and of two that start together the
+-- deeper. Where the two do nest, the ancestor answers first, as before.
+CREATE OR REPLACE PERFETTO TABLE _det_composables AS
 WITH calls AS MATERIALIZED (
-    SELECT s.slice_id, s.name, s.dur
+    SELECT s.slice_id, s.name, s.ts, s.dur, s.utid
     FROM _slice_win s
     JOIN _compose_own o ON o.name = s.name
     WHERE s.is_main_thread = 1
-      AND s.name GLOB '{{name_glob}}'
+      AND (s.name = '{{name_glob}}' OR s.name GLOB '{{name_glob}}')
 ),
-nest AS MATERIALIZED (
-    SELECT c.slice_id,
-           -- The nearest call of the app's own that this one runs inside:
-           -- its time is that call's, less this one's.
-           (SELECT a.id FROM ancestor_slice(c.slice_id) a
-            JOIN calls p ON p.slice_id = a.id
-            ORDER BY a.depth DESC LIMIT 1)                         AS outer_id,
-           -- The nearest pass around it: what composed it is what that
-           -- pass sits under.
+passes AS MATERIALIZED (
+    SELECT s.slice_id, s.utid, s.ts, s.ts + s.dur AS te, s.depth
+    FROM _slice_win s
+    WHERE s.is_main_thread = 1 AND s.name = 'Compose:recompose'
+)
+-- The name under the fold every detector groups by (#831).
+SELECT c.slice_id, COALESCE(f.family, c.name) AS name, c.ts, c.dur,
+       -- The nearest call of the app's own that this one runs inside:
+       -- its time is that call's, less this one's.
+       (SELECT a.id FROM ancestor_slice(c.slice_id) a
+        JOIN calls p ON p.slice_id = a.id
+        ORDER BY a.depth DESC LIMIT 1)                         AS outer_id,
+       -- The nearest pass around it: what composed it is what that
+       -- pass sits under. Its ancestor on the same track; else, on a
+       -- track of its own, the innermost pass on its thread that holds it.
+       COALESCE(
            (SELECT a.id FROM ancestor_slice(c.slice_id) a
             WHERE a.name = 'Compose:recompose'
-            ORDER BY a.depth DESC LIMIT 1)                         AS pass_id
-    FROM calls c
-),
-composed AS (
+            ORDER BY a.depth DESC LIMIT 1),
+           (SELECT p.slice_id FROM passes p
+            WHERE p.utid = c.utid AND p.ts <= c.ts AND p.te >= c.ts + c.dur
+            ORDER BY p.ts DESC, p.depth DESC LIMIT 1))         AS pass_id
+FROM calls c
+LEFT JOIN _name_family f ON f.name = c.name;
+
+WITH composed AS (
     SELECT n.slice_id,
            CASE
                WHEN pp.name = 'Recomposer:recompose' THEN 'frame'
@@ -83,14 +137,13 @@ composed AS (
                     OR (p.id IS NOT NULL AND p.parent_id IS NULL) THEN 'first'
                ELSE 'elsewhere'
            END                                                     AS how
-    FROM nest n
+    FROM _det_composables n
     LEFT JOIN slice p ON p.id = n.pass_id
     LEFT JOIN slice pp ON pp.id = p.parent_id
 ),
 inner_time AS (
-    SELECT n.outer_id AS slice_id, SUM(c.dur) AS ns
-    FROM nest n
-    JOIN calls c USING (slice_id)
+    SELECT n.outer_id AS slice_id, SUM(n.dur) AS ns
+    FROM _det_composables n
     WHERE n.outer_id IS NOT NULL
     GROUP BY n.outer_id
 ),
@@ -104,7 +157,7 @@ grouped AS (
            SUM(w.how = 'frame')                                    AS in_frame,
            SUM(w.how = 'measure')                                  AS in_measure,
            SUM(w.how = 'elsewhere')                                AS elsewhere
-    FROM calls c
+    FROM _det_composables c
     JOIN composed w USING (slice_id)
     LEFT JOIN inner_time i USING (slice_id)
     GROUP BY c.name
@@ -122,41 +175,25 @@ SELECT
         || CASE WHEN elsewhere > 0 THEN ' · ' || elsewhere || ' elsewhere' ELSE '' END, 4)
                                                              AS detail
 FROM grouped
-WHERE self_ns >= {{min_self_ms}} * 1000000
-ORDER BY self_ms DESC, location
-LIMIT 20;
+ORDER BY self_ms DESC, location;
 
 -- @intervals
 --
--- A row stands for what `self_ms` counts: each of its calls, less the calls
--- of the app's own nested in it, which are their own rows' or under the bar.
--- The gaps before, between and after those, found by ordering them. They do
+-- A row stands for what `self_ms` counts, read off the calls the first
+-- query wrote down: each of its calls, less the calls of the app's own
+-- nested in it, which are their own rows' or under the bar. The gaps before, between and after those, found by ordering them. They do
 -- not overlap one another — one nested in another would have that one for
 -- its nearest — so the gaps are the call's own time exactly.
 
-WITH calls AS MATERIALIZED (
-    SELECT s.slice_id, s.name, s.ts, s.dur
-    FROM _slice_win s
-    JOIN _compose_own o ON o.name = s.name
-    WHERE s.is_main_thread = 1
-      AND s.name GLOB '{{name_glob}}'
-),
-nest AS MATERIALIZED (
-    SELECT c.slice_id, c.ts, c.dur,
-           (SELECT a.id FROM ancestor_slice(c.slice_id) a
-            JOIN calls p ON p.slice_id = a.id
-            ORDER BY a.depth DESC LIMIT 1)                         AS outer_id
-    FROM calls c
-),
-named AS MATERIALIZED (
+WITH named AS MATERIALIZED (
     SELECT c.slice_id, c.ts, c.ts + c.dur AS te
-    FROM calls c
-    JOIN _rows r ON r.location = c.name
+    FROM _det_composables c
+    WHERE c.name IN (SELECT location FROM _rows)
 ),
 kids AS MATERIALIZED (
     SELECT n.outer_id AS slice_id, n.ts AS cs, n.ts + n.dur AS ce,
            LAG(n.ts + n.dur) OVER (PARTITION BY n.outer_id ORDER BY n.ts) AS prev_end
-    FROM nest n
+    FROM _det_composables n
     JOIN named p ON p.slice_id = n.outer_id
 )
 SELECT COALESCE(k.prev_end, p.ts) AS ts, k.cs - COALESCE(k.prev_end, p.ts) AS dur

@@ -18,7 +18,7 @@ body:
         The output of `echolot doctor -q`, run in the project. Three lines,
         four where Codex is used, and the first carries every version that
         can change the answer:
-        `echolot 0.17.0 · trace_processor v56.1 · perfetto 0.57.2 · python 3.14.7`.
+        `echolot 0.24.0 · trace_processor v59.1 · perfetto 0.59.1 · python 3.14.7`.
         The second is the state of the `.claude/` layer, the `codex:` line
         comes next where Codex is used, and the last says how many
         self-checks passed — with every failure listed under it.
@@ -86,6 +86,33 @@ body:
     attributes:
       label: Reproduction details
       description: List the steps, fixture, or safe sample needed to reproduce the problem.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: device
+    attributes:
+      label: What it takes
+      description: |
+        What building or checking this needs. The answer sets the issue's
+        label, and the Copilot coding agent, which works without a device,
+        takes only `no-device` issues. See
+        [Filing an issue](https://github.com/grishan0v/echolot/blob/main/docs/planning.md#filing-an-issue).
+      options:
+        - "The repository alone: the code, the tests and the traces they make"
+        - "A device, a real app or a recorded trace that is not in the repository"
+    validations:
+      required: true
+
+  - type: input
+    id: llm
+    attributes:
+      label: LLM assistance
+      description: |
+        `none`, or the tool, the model and what it wrote. A model may help
+        with the words; the command, the output and the steps above come from
+        a run on your own machine. See
+        [CONTRIBUTING](https://github.com/grishan0v/echolot/blob/main/CONTRIBUTING.md#llm-assistance).
     validations:
       required: true
 

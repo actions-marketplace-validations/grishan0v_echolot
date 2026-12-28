@@ -30,7 +30,6 @@ from pathlib import Path
 import pytest
 
 from echolot import hunt as hunt_mod
-from echolot import main as main_mod
 from echolot import mark, recorder
 from echolot import report as report_mod
 from echolot.main import NOT_RUN, main
@@ -126,7 +125,9 @@ def opened(monkeypatch) -> list:
     seen: list = []
 
     class Session:
-        def __init__(self, trace, binary=None):
+        cut = None
+
+        def __init__(self, trace, binary=None, **_):
             seen.append(binary)
 
         def __enter__(self):
@@ -136,9 +137,19 @@ def opened(monkeypatch) -> list:
             return False
 
         def query(self, sql):
+            # One process with a name, so that probe goes past the check
+            # for a file with no trace data in it, and the one it picks.
+            if "COUNT(*) AS n FROM process" in sql:
+                return [{"n": 1}]
+            if "p.upid AS upid" in sql:
+                return [{"upid": 1, "pid": 4100, "name": "com.example.app", "slices": 0}]
             return []
 
-    monkeypatch.setattr(main_mod, "TraceSession", Session)
+        def exec_script(self, sql):
+            # The tables probe builds of the process's slices (#1158).
+            return None
+
+    monkeypatch.setattr("echolot.tp.TraceSession", Session)
     return seen
 
 
@@ -242,8 +253,8 @@ def _quiet(toolchain: dict) -> dict:
 @pytest.mark.parametrize("toolchain,footer", [
     ({"trace_processor": "v48.0", "source": "toolchain.tp_binary", "binary": CUSTOM},
      "trace_processor v48.0 (custom binary from toolchain.tp_binary, pin bypassed)"),
-    ({"trace_processor": "v56.1", "source": "pinned", "binary": None},
-     "trace_processor v56.1"),
+    ({"trace_processor": "v59.1", "source": "pinned", "binary": None},
+     "trace_processor v59.1"),
 ], ids=["custom", "pinned"])
 def test_a_report_where_nothing_fired_keeps_silent_and_the_footer(toolchain, footer):
     lines = report_mod.to_markdown(_quiet(toolchain)).splitlines()

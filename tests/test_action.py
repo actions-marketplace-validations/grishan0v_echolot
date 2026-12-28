@@ -55,20 +55,40 @@ def test_a_traces_input_names_each_file_once_in_the_order_given(tmp_path: Path) 
                                       "Startup_iter001.perfetto-trace"], files)
     check("and every line named something", missed == [], missed)
 
-    files, missed = ci.expand("build/**/Missing_*.perfetto-trace\nbuild\nnope.trace", tmp_path)
-    check("a glob that matches nothing, a directory and a missing file are each named",
-          files == [] and missed == ["build/**/Missing_*.perfetto-trace", "build", "nope.trace"],
-          missed)
+    files, missed = ci.expand("build/**/Missing_*.perfetto-trace\nnope.trace", tmp_path)
+    check("a glob that matches nothing and a missing file are each named",
+          files == [] and missed == ["build/**/Missing_*.perfetto-trace", "nope.trace"], missed)
 
 
-def test_analyze_stops_on_a_line_that_names_no_trace(tmp_path: Path, capsys) -> None:
-    (tmp_path / "bench").mkdir()
+def test_a_line_that_matches_directories_only_names_them(tmp_path: Path) -> None:
+    """A benchmark's output directory is named as `analyze` reads it (#1824):
+    by its path, or by a glob, as the device's directory, named after the
+    device, has to be. A line that matches files still names the files."""
+    connected = tmp_path / "outputs" / "release" / "connected"
+    for device in ("phone_b", "phone_a"):
+        (connected / device).mkdir(parents=True)
+        (connected / device / "Startup_iter000_2026-11-26-17-51-03.perfetto-trace").write_bytes(b"")
+
+    files, missed = ci.expand("outputs/release/connected/phone_a\n"
+                              "outputs/*/connected/*\n", tmp_path)
+    check("the directory named, then the glob's directories sorted, and nothing twice",
+          files == [connected / "phone_a", connected / "phone_b"] and missed == [],
+          (files, missed))
+
+    files, _ = ci.expand("outputs/**", tmp_path)
+    check("a glob that matches files and directories names the files alone",
+          files == sorted(connected.glob("*/*.perfetto-trace")), files)
+
+
+def test_analyze_stops_on_a_line_that_names_nothing(tmp_path: Path, capsys) -> None:
     code = ci.main(["analyze", "--echolot", "/bin/false", "--config", "echolot.yml",
-                    "--out", str(tmp_path / "out"), "--traces", "bench", "--root", str(tmp_path)])
+                    "--out", str(tmp_path / "out"), "--traces", "bench\n*.trace",
+                    "--root", str(tmp_path)])
     said = capsys.readouterr().out
     check("the step fails, before echolot is called", code == 1, said)
-    check("and says the directory needs the traces of one test named in it",
-          "`bench` names no trace — it is a directory" in said, said)
+    check("and names each line that named nothing",
+          "`bench` names no trace and no directory" in said
+          and "`*.trace` names no trace and no directory" in said, said)
 
 
 TWO_SCENARIOS = """\
@@ -121,6 +141,90 @@ def test_analyze_measures_the_scenario_the_input_names(tmp_path: Path, monkeypat
     check("and echolot names the ones it has",
           "no such scenario in this config. It has `first_frame`, `loaded`" in said.err,
           said.err[-400:])
+
+
+
+def test_analyze_reads_a_benchmarks_directory_as_analyze_does(tmp_path: Path, monkeypatch,
+                                                                capfd) -> None:
+    """A device's directory named by a glob reaches `echolot analyze` as the
+    directory, and the report is of the test's latest sitting, with the
+    earlier one left out, where a glob of the test's files would have merged
+    both (#1824)."""
+    from echolot import fixture
+    trace = fixture.build()
+    device = (tmp_path / "app" / "build" / "outputs" / "connected_android_test_additional_output"
+              / "release" / "connected" / "phone_a")
+    device.mkdir(parents=True)
+    for n, when in (("000", "2026-11-20-10-00-00"), ("001", "2026-11-20-10-01-00"),
+                    ("000", "2026-11-26-17-50-03"), ("001", "2026-11-26-17-51-03")):
+        (device / f"StartupBenchmark_startup_iter{n}_{when}.perfetto-trace").write_bytes(trace)
+    config = tmp_path / "echolot.yml"
+    config.write_text(TWO_SCENARIOS)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+    out = tmp_path / "out"
+
+    code = ci.main(["analyze", "--echolot", _echolot(tmp_path), "--config", str(config),
+                    "--out", str(out), "--traces",
+                    "app/build/outputs/connected_android_test_additional_output/*/connected/*",
+                    "--root", str(tmp_path)])
+    said = capfd.readouterr()
+    check("the step reads it", code == 0, said.err[-600:])
+    check("and lists the directory as it was named", f"1 path(s):\n  {device}/" in said.out,
+          said.out[-400:])
+    read = json.loads((out / "report.json").read_text(encoding="utf-8")).get("directories")
+    check("the report is of the test's latest sitting, two traces of four",
+          [(r["shape"], r["test"], r["read"]) for r in read or []]
+          == [("macrobenchmark", "StartupBenchmark_startup", 2)], read)
+    check("and the step's output is that report",
+          f"report={out / 'report.json'}" in (tmp_path / "outputs").read_text(encoding="utf-8"))
+
+
+
+def test_the_test_input_picks_the_test_analyze_reads(tmp_path: Path, monkeypatch,
+                                                      capfd) -> None:
+    """The `test` input reaches `echolot analyze` as `--test`, and an empty one
+    passes none, so a directory of two tests is refused with the commands that
+    read each, as `analyze` refuses it (#1825)."""
+    from echolot import fixture
+    trace = fixture.build()
+    device = tmp_path / "connected" / "phone_a"
+    device.mkdir(parents=True)
+    for name in ("StartupBenchmark_startup_iter000_2026-11-26-17-50-03",
+                 "ScrollBenchmark_feed_iter000_2026-11-26-17-55-03",
+                 "ScrollBenchmark_feed_iter001_2026-11-26-17-56-03"):
+        (device / f"{name}.perfetto-trace").write_bytes(trace)
+    config = tmp_path / "echolot.yml"
+    config.write_text(TWO_SCENARIOS)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "outputs"))
+
+    def analyze(test: str, traces: str = "connected/*") -> tuple[int, Path, str]:
+        out = tmp_path / f"out-{test or 'none'}"
+        capfd.readouterr()
+        code = ci.main(["analyze", "--echolot", _echolot(tmp_path), "--config", str(config),
+                        "--out", str(out), "--traces", traces, "--test", test,
+                        "--root", str(tmp_path)])
+        said = capfd.readouterr()
+        return code, out / "report.json", said.out + said.err
+
+    code, path, said = analyze("ScrollBenchmark_feed")
+    read = json.loads(path.read_text(encoding="utf-8"))["directories"] if code == 0 else None
+    check("the input's test, and only its traces", code == 0 and "test ScrollBenchmark_feed"
+          in said and [(r["test"], r["read"]) for r in read] == [("ScrollBenchmark_feed", 2)],
+          (code, read, said[-600:]))
+
+    code, path, said = analyze("")
+    check("without it, two tests are refused, with the command that reads each",
+          code == 2 and not path.exists() and "holds the traces of 2 Macrobenchmark tests"
+          in said and "--test StartupBenchmark_startup" in said
+          and not any(line.startswith("test ") for line in said.splitlines()),
+          (code, said[-600:]))
+
+    code, path, said = analyze("StartupBenchmark_startup",
+                               "connected/phone_a/StartupBenchmark_*.perfetto-trace")
+    check("and a test with trace files named, no directory, is refused by `analyze`",
+          code == 2 and not path.exists()
+          and "it picks a test in a Macrobenchmark's directory, and none was named" in said,
+          (code, said[-600:]))
 
 
 # --- the baseline -----------------------------------------------------------
@@ -287,8 +391,9 @@ def test_a_baseline_that_is_not_there_leaves_the_outputs_empty(tmp_path: Path, m
     check("a warning, and the step passes", code == 0
           and "::warning" in capsys.readouterr().out)
     check("with nothing to compare", outputs.read_text()
-          == "baseline=\ncomparison=\nmoved=\nappeared=\nvanished=\nfailed=\n",
-          outputs.read_text())
+          == "baseline=\ncomparison=\nmoved=\nappeared=\nvanished=\nheld=\nheld-rows=\n"
+             "verdict=\nheadline=\nwindow-delta-ms=\nwindow-holds=\ncomparable=\nwarnings=\nunlike=\n"
+             "failed=\n", outputs.read_text())
 
 
 # --- what a person reads ----------------------------------------------------
@@ -379,9 +484,16 @@ LAST_WITHOUT_ACTION = (0, 10, 0)
 def test_the_documents_call_the_action_at_a_ref_that_has_it() -> None:
     version = tuple(int(p) for p in __version__.split(".")[:3])
     want = "main" if version <= LAST_WITHOUT_ACTION else f"v{__version__}"
-    found = {(doc, ref) for doc in ("README.md", "docs/compare.md")
+    langs = yaml.safe_load((ROOT / "docs" / "languages.yml").read_text(encoding="utf-8"))
+    # The READMEs showed it too, until they became a walk through the page in
+    # the browser (#1393); they link to compare.md's "In CI" instead.
+    docs = []
+    for info in langs["languages"].values():
+        docs_dir = "docs" if info["docs_dir"] in (".", "") else f"docs/{info['docs_dir']}"
+        docs.append(f"{docs_dir}/compare.md")
+    found = {(doc, ref) for doc in docs
              for ref in re.findall(r"uses: grishan0v/echolot@([\w.]+)",
                                    (ROOT / doc).read_text(encoding="utf-8"))}
-    check("the README and docs/compare.md show the action", {d for d, _ in found}
-          == {"README.md", "docs/compare.md"}, found)
+    check("every compare.md shows the action", {d for d, _ in found}
+          == set(docs), found)
     check(f"at `{want}`", {r for _, r in found} == {want}, found)

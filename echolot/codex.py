@@ -4,8 +4,11 @@ Codex reads it, and the copies its /import leaves behind.
 Codex runs commands in a sandbox with no network, and echolot needs localhost
 (sandbox.py says why). One rule runs the `echolot` command outside it and
 nothing else, and `init --for codex` writes that rule into
-`.codex/rules/echolot.rules` (#191). Three things decide whether it works, and
-`doctor` and `status` say each of them:
+`.codex/rules/echolot.rules` (#191). Two more beside it run `./gradlew` and
+`adb` outside it the same way, which an investigation needs to rebuild the
+app and put it on the phone, and which `echolot ui` grants a Codex it starts
+through this file (#454). Three things decide whether it works, and `doctor`
+and `status` say each of them:
 
 - the file. It is echolot's alone, so `init` writes it whole, and an edit
   made here is kept the way `init` keeps an edited file of the `.claude/`
@@ -31,7 +34,6 @@ them on purpose.
 from __future__ import annotations
 
 import errno
-import hashlib
 import os
 import re
 import textwrap
@@ -39,6 +41,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from . import sandbox
+from .files import text_sha256 as _sha
 
 KEY = "codex"
 RULE_PATH = Path(".codex") / "rules" / "echolot.rules"
@@ -70,16 +73,44 @@ prefix_rule(
         "python3 -m echolot doctor",
     ],
 )
+
+# An investigation also rebuilds the app and puts it on the phone, and both
+# need what the sandbox refuses: Gradle downloads, and writes under ~/.gradle;
+# adb talks to its server on localhost. So these two run outside it the same
+# way, each as a command line of its own, without asking each time.
+prefix_rule(
+    pattern = ["./gradlew"],
+    decision = "allow",
+    justification = "an investigation rebuilds the app: Gradle needs the network and ~/.gradle",
+    match = [
+        "./gradlew :app:installDebug",
+    ],
+    not_match = [
+        "gradle installDebug",
+    ],
+)
+
+prefix_rule(
+    pattern = ["adb"],
+    decision = "allow",
+    justification = "an investigation drives the phone: adb needs its server on localhost",
+    match = [
+        "adb devices",
+        "adb shell am force-stop com.example.app",
+    ],
+)
 """
 
 # Hashes of the rule files earlier releases wrote. When RULE_FILE changes, the
 # hash of the text it had goes here: a file that still matches one is ours and
 # untouched, and `init` brings it up to date instead of keeping it as an edit.
-_EARLIER: frozenset[str] = frozenset()
+_EARLIER: frozenset[str] = frozenset({
+    # 0.10.0 to 0.17.0: the `echolot` rule alone, without `./gradlew` and `adb`.
+    "05580ba107b3b63e211a1d7a5ce071d139f4685b5b586876e25e994ac2fec95f",
+})
 
-
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+# What an investigation runs outside the sandbox, as the rules name each.
+COMMANDS = ("echolot", "./gradlew", "adb")
 
 
 def rule_state(project: Path) -> str:
@@ -100,6 +131,32 @@ def rule_state(project: Path) -> str:
     if text == RULE_FILE:
         return "current"
     return "stale" if _sha(text) in _EARLIER else "edited"
+
+
+def lets_out(text: str) -> list[str]:
+    """Which of `COMMANDS` a rules file lets out of the sandbox, in their
+    order: a `prefix_rule` each, not commented out, whose pattern is that one
+    word and whose decision is `allow`, read as `sandbox.lets_echolot_out`
+    reads the first."""
+    calls = sandbox._calls(sandbox._uncommented(text), "prefix_rule")
+    out = []
+    for word in COMMANDS:
+        pattern = re.compile(r"""\bpattern\s*=\s*\[\s*(["'])""" + re.escape(word) + r"""\1\s*,?\s*\]""")
+        for call in calls:
+            decision = sandbox._DECISION.search(call)
+            if pattern.search(call) and decision and decision.group(2) == "allow":
+                out.append(word)
+                break
+    return out
+
+
+def project_lets_out(project: Path) -> list[str]:
+    """What the project's own `.codex/rules/echolot.rules` lets out, as it
+    is now; nothing when it is not there or does not read."""
+    try:
+        return lets_out((project / RULE_PATH).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return []
 
 
 def write_rule(project: Path, force: bool = False) -> tuple[str, OSError | None]:
@@ -256,11 +313,27 @@ def home_rules(env: Mapping[str, str] | None = None) -> str:
 
 # --- the copies /import leaves ---------------------------------------------
 
+def same_file(a: Path, b: Path) -> bool:
+    """Whether two paths are one file: a link, or a directory linked in above it."""
+    try:
+        return a.samefile(b)
+    except OSError:
+        return False
+
+
 def imported(project: Path) -> list[str]:
-    """Copies of echolot's skills and subagent where Codex's /import puts them."""
+    """Copies of echolot's skills and subagent where Codex's /import puts them.
+
+    The door there that is the layer's own door is no copy: a project that
+    keeps one skills directory for several agents links `.claude/skills` to
+    `.agents/skills`, and `init` installed through the link. Listed as a copy
+    to remove, it was the door itself (#503).
+    """
     found = []
     skills = project / ".agents" / "skills"
-    if (skills / "echolot" / "SKILL.md").is_file():
+    door = skills / "echolot" / "SKILL.md"
+    if door.is_file() and not same_file(door, project / ".claude" / "skills"
+                                        / "echolot" / "SKILL.md"):
         found.append(".agents/skills/echolot/")
     for d in sorted(skills.glob("source-command-echolot-*")):
         if (d / "SKILL.md").is_file():
@@ -273,9 +346,27 @@ def imported(project: Path) -> list[str]:
 # --- the verdict -------------------------------------------------------------
 
 def in_use(project: Path, keys: list[str], env: Mapping[str, str] | None = None) -> bool:
-    """Whether Codex is worth a line here: chosen, found, or running this."""
-    return (KEY in keys or (project / ".codex").is_dir()
+    """Whether Codex is worth a line here: chosen, found, or running this.
+
+    A `.codex/` folder counts until the project chooses its agents. Once the
+    choice is recorded and leaves Codex out, the folder is someone's MCP
+    servers for Codex and nothing echolot was asked to look after: the line
+    `NO RULE` on every `echolot` was a warning about a choice already made
+    (#503). `doctor` still says once that the folder is there (`unchosen`).
+    """
+    return (KEY in keys or (_folder(project) and not unchosen(project))
             or sandbox.host(env) == sandbox.CODEX or bool(imported(project)))
+
+
+def _folder(project: Path) -> bool:
+    return (project / ".codex").is_dir()
+
+
+def unchosen(project: Path) -> bool:
+    """A `.codex/` folder here, and a recorded choice of agents without Codex."""
+    from . import hosts  # late: hosts imports this module
+    chosen = hosts.load_choice(project)
+    return _folder(project) and chosen is not None and KEY not in chosen
 
 
 def init_command(keys: list[str], project: Path | None = None) -> str:
@@ -365,6 +456,11 @@ def one_line(project: Path, keys: list[str],
         line = (f"NO RULE — nothing lets echolot out of the sandbox → "
                 f"`{a['command']}`, run outside it: the sandbox keeps .codex/ "
                 f"read-only")
+    if a["state"] == "stale" and not (verdict == "current" and a["own"]):
+        # The project's own file as an older echolot wrote it, whichever rule
+        # Codex reads now: it lets echolot out, and not what an
+        # investigation runs besides.
+        line += f" · {RULE_SHOWN} here is from an older echolot → `{a['command']}`"
     if a["copies"]:
         line += (f" · {len(a['copies'])} copies of echolot's skills that nothing "
                  f"keeps current (`echolot doctor` lists them)")
@@ -382,6 +478,12 @@ def print_status(project: Path, keys: list[str],
     env = os.environ if env is None else env
     a = assess(project, keys, env)
     if a is None:
+        if unchosen(project):
+            print("\n## Codex in this project\n")
+            _say(f"There is a .codex/ folder here, and the agents this project "
+                 f"chose leave Codex out, so echolot says nothing about Codex "
+                 f"elsewhere. To run echolot in Codex: `{init_command(keys, project)}`, "
+                 f"outside its sandbox.")
         return None
     verdict, found = a["verdict"], a["found"]
     print("\n## Codex in this project\n")
@@ -416,6 +518,9 @@ def print_status(project: Path, keys: list[str],
              f"for the commands it runs. Or, for every project: "
              f"{sandbox.CODEX_RULE} in {home_rules(env)}echolot.rules.",
              first="  → ", rest="    ")
+    if a["state"] == "stale" and not (verdict in ("current", "untrusted") and a["own"]):
+        _say(f"{RULE_SHOWN} here is from an older echolot: `{a['command']}` brings "
+             f"it up to date.", first="  → ", rest="    ")
     if a["copies"]:
         print("\n  Copies of echolot's skills that nothing keeps current:")
         for rel in a["copies"]:

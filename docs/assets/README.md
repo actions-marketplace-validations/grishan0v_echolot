@@ -2,18 +2,24 @@
 
 [← Docs index](../README.md) · [README](../../README.md)
 
-The README shows two kinds of picture: the logo, which a designer drew, and
-its tables, which [render.py](render.py) draws and commits next to it. Change
-the script, then draw them again:
+The README shows three kinds of picture: the logo, which a designer drew,
+its tables, which [render.py](render.py) draws and commits next to it, and
+screenshots of `echolot ui`, one for each step of its walk through the page.
+Change the script, then draw the tables again:
 
 ```bash
-python docs/assets/render.py                     # the sample report, the tables' alt text, the .svg files
+python docs/assets/render.py                     # the sample report, the tables' words, the .svg files
 python docs/assets/render.py --preview /tmp/pv   # plus the README as four pages: light and dark, desktop and phone
 ```
 
-The script first writes the README's sample report: what `analyze` prints
-for the demo app, `echolot/demo.py`. `tests/test_doc_samples.py` fails when
-the README's sample differs from the demo's report, and
+The script first writes the sample report: what `analyze` prints for the
+demo app, `echolot/demo.py`, into [Analysing](../analysing.md#an-example-report)
+and its translations; the README showed it until it became a walk through the
+page. Then the words under each table: the detectors' in the README, the one
+of what to type in the agent in [The agent layer](../agent-layer.md#installing-the-plugin),
+beside the plugin's install (`SHOWN_IN` in the script).
+`tests/test_doc_samples.py` fails when the sample differs from the demo's
+report, and
 `tests/test_readme_pictures.py` draws everything once more and fails when a
 committed file differs from what the script draws now.
 
@@ -23,10 +29,14 @@ GitHub draws a Markdown table with a border round every cell and a stripe on
 every other row, and its stylesheet is not the README's to change. A picture
 can take the logo's colours and leave room between the rows.
 
-What a picture takes away, the README gives back. The words of each table go
-into its alt text, which the script writes, for a screen reader, a search and
-a page with its images off. Whatever a reader has to copy stays text: the
-install commands are code blocks.
+What a picture takes away, the README gives back. The script writes the words
+of each table under it, a row an item, folded into a `<details>` block, for a
+screen reader, a search and a page with its images off; the picture's alt text
+is one sentence that names the table. The words used to be the alt text
+itself, 966 characters for the detectors: a screen reader says an alt in one
+breath, with no way to skip a row, and wherever the alt is shown it is a wall
+of text. Whatever a reader has to copy stays text: the install commands are
+code blocks.
 
 ## Where the words come from
 
@@ -69,23 +79,28 @@ install commands are code blocks.
   with libimagequant: a quarter of the size, and no difference the eye can
   find.
 - **The card for links, not drawn here either.** `social-preview.png` is what
-  GitHub shows where a link to the repository is shared: the plate version of
+  GitHub shows where a link to the repository is shared, and what the
+  documentation site gives as `og:image` for a link to any of its pages: the plate version of
   the logo in the middle of a 1280 × 640 plate of the same slate, the size
   GitHub asks for. The logo takes the middle 550 × 446, so an app that crops
   the card to a square still shows all of it. GitHub takes the card only in
   Settings → General → Social preview and has no API for it, so a new one is
   uploaded there by hand. `tests/test_readme_pictures.py` holds it to that
   size and to GitHub's limit of 1 MB.
-- **The plugin's icon, drawn here but not by render.py.**
+- **The plugin's icon and the site's, drawn here but not by render.py.**
   `plugins/echolot/.claude-plugin/icon.png` is what Claude's plugin directory
-  shows beside the plugin's name: a circle's outline and the same circle
-  shifted right four times, each copy's left arc ending on the outline, in
-  the slate and the sphere's three colours. [icon.py](icon.py) draws it,
-  1024 × 1024, with Pillow, which neither extra carries:
+  shows beside the plugin's name: the logo's sphere of dots on the slate, the
+  dots growing and brightening toward the viewer, in the sphere's three
+  colours from the top down. [icon.py](icon.py) draws it, 1024 × 1024, with
+  Pillow, which neither extra carries:
   `uv run --no-project --with pillow python docs/assets/icon.py`. The
   directory takes the icon once, at the first submission, so the script is
   kept for the next picture. `tests/test_plugin.py` holds the file to the
-  directory's rules: a square PNG, 512 to 2048 px a side, under 2 MB.
+  directory's rules: a square PNG, 512 to 2048 px a side, under 2 MB. The
+  same run writes `site-icon.png`, the same picture at 128 × 128, which the
+  documentation site shows in its header and on the browser's tab. The
+  slate stays behind the sphere there too: without it, at a tab's 16 px,
+  the mint dots fade into a white page.
 - **Flat SVG, system fonts.** GitHub's own font stacks, no web fonts: an SVG
   served from this repository cannot load them.
 - **Full addresses.** The README names each picture at
@@ -102,3 +117,34 @@ install commands are code blocks.
   one goes. A new picture gets a new name.
 - **No real project.** The names are the README's placeholders:
   `com.example.app`, `StoreRepository`.
+
+## The screenshots of the page
+
+`ui-dash-ready.png`, `ui-dash-setup.png`, `ui-dash-check.png`,
+`ui-dash-report.png`, `ui-dash-compare.png` and `ui-dash-dig.png`, in English
+here and in Russian under `ru/`, are the six steps of the README's walk
+through `echolot ui`. No script draws them: they are taken by hand, from a
+real run, and taken again when the part of the page they show changes.
+[The page's own guide](../ui.md) shows `ui-dash.png`, `ui-dash-phone.png`,
+`ui-dash-check.png`, `ui-dash-report.png` and `ui-dash-compare.png`, the last
+three the README's own; the phone's at 390 px wide, the first screen of it,
+and not scaled. `ui-ready.png`, `ui-setup.png`, `ui-check.png`,
+`ui-report.png`, `ui-compare.png` and `ui-dig.png` are the walk's pictures
+before the page became one screen: released READMEs still show them, so they
+stay, and nothing names them any more.
+
+- **A real app, never a private one.** A published open-source app checked on
+  a real phone, or echolot's own demo app. Nothing on a screenshot may name a
+  project that is not public: its package, its classes, its paths.
+- **One language a set.** The English page for `README.md`, the Russian one,
+  switched with the page's own `EN` / `RU`, for `README.ru.md`. What the page
+  shows from the analysis stays English in both, as it does on the page.
+- **The light theme, a desktop's width.** A headless Chrome, the one
+  `tests/browser.py` drives, 1280 px wide at twice the pixels and with
+  reduced motion, so every tile stands where it ends; cut to the part the
+  step is about and scaled to 1760 px. The README shows each at 880 px.
+- **Light enough for the repository.** Reduced to 256 colours or fewer,
+  under 400 KB each; `tests/test_readme_pictures.py` holds the six of each
+  language to being there, in the README's order, and to that size.
+- **Full addresses**, as for the tables, and a new name for a new picture
+  once a release has shown the old one.

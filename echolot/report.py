@@ -3,95 +3,34 @@
 Two formats from one set of data:
   JSON      — the agent's input, stable schema
   Markdown  — for humans and for slides
+
+Built and merged across repeats here, section by section; a detector's rows
+are merged in merge.py, and both formats are written in render.py.
 """
 
 from __future__ import annotations
 
-import fnmatch
+import base64
+import gzip
+import hashlib
 import json
-import re
-from pathlib import Path
 from datetime import datetime, timezone
+from pathlib import Path
 from statistics import median
 from typing import Any
 
-from . import stats, table
+from . import files
+from . import critical as critical_mod
+from . import launch as launch_mod
+from . import names as names_mod
+from . import needs as needs_mod
+from . import recording as recording_mod
+from . import stacks as stacks_mod
+from .merge import AT, CORE_KINDS, _FLOORED, _OVER, _merge_debuggable, merge_rows, short_runs
 
-COLUMNS = ["location", "runs", "count", "self_ms", "total_ms", "max_ms",
-           "covered_ms", "code", "detail"]
-# Keys a row may carry that are not columns. `_table` renders anything it does
-# not know as an extra column, which is right for a detector that invents one
-# and wrong for bookkeeping the report writes itself. `places` is the json
-# side of the `code` column — see place.py — and `stacks` the json side of
-# what the evidence says the samples named — see stacks.py. `unfinished` is a
-# marker that never closed, which its numbers say with a `≥`.
-HIDDEN = {"spread", "places", "stacks", "unfinished"}
-HEADERS = {
-    "location": "Where",
-    "runs": "Runs",
-    "count": "N",
-    "self_ms": "Self, ms",
-    "total_ms": "Total, ms",
-    "max_ms": "Max, ms",
-    "covered_ms": "Instrumented, ms",
-    "code": "In the code",
-    "detail": "Evidence",
-}
-
-# Columns averaged by median when repeats are merged.
-NUMERIC = ["count", "self_ms", "total_ms", "max_ms", "covered_ms"]
-
-# Columns whose per-run values survive the merge, in `spread`. The median alone
-# cannot say whether a number is steady: 120 ms from (118, 119, 121) and 120 ms
-# from (12, 120, 890) read identically, and only the second one means the next
-# run will say something else. Three columns rather than all five, because the
-# whole point of the report is that it stays small:
-#   self_ms and total_ms — one of the two is the ranking metric (`metric_of`),
-#   every conclusion is drawn from it, so its stability is what decides
-#   whether a conclusion holds;
-#   max_ms — where a single slow occurrence shows up at all, and a median over
-#   maxima across repeats is exactly what hides one.
-SPREAD = ["self_ms", "total_ms", "max_ms"]
-
-# Names that differ only by numbers are one phenomenon: 'Lock contention (owner
-# tid: 1234)' and the same with tid 5678, `Choreographer#doFrame 55112` in one
-# run and `55120` in the next, worker-2 and worker-5 of one pool.
-_NUMBER = re.compile(r"0x[0-9a-fA-F]+|\d+")
-
-
-def family(name: str, keep: str | None = None) -> str:
-    """Collapses names that differ only by numbers.
-
-    Used by `names` to keep an inventory of a real trace from running to
-    thousands of rows, and by `compare` as the second matching pass: without
-    it a thread pool that handed the work to another worker reads as one row
-    vanishing and an unrelated one appearing.
-
-    `keep` is a prefix whose numbers are nobody's accident. Everything this
-    collapses — a tid inside a lock note, a frame number, worker-2 against
-    worker-5 — is a number the runtime chose, and two names differing only
-    there are one phenomenon. A marker the agent placed is the opposite case:
-    it wrote the digits itself, to tell two things apart.
-
-    That cost a real finding. An agent instrumenting a migration ladder wrote
-    `AGENTTMP_fill_v4` and `AGENTTMP_fill_v6` around the two rungs, and got
-    back one row — `AGENTTMP_fill_v# · N=2 · 1447 ms`. One stage that happens
-    twice looks ordinary; two rungs where the second repeats the first is the
-    bug it was hunting. The tool had both rows and merged them.
-    """
-    if keep and name.startswith(keep):
-        return name
-    # One pass: the digits pass after the hex one rewrote its `0x#` as `#x#`.
-    return _NUMBER.sub(lambda m: "0x#" if m.group(0).startswith("0x") else "#", name)
-
-
-def metric_of(row: dict[str, Any]) -> str:
-    """Which column this row is judged by.
-
-    Self time where a detector measures it, total time otherwise. One rule,
-    used for ranking inside a report and for the delta between two.
-    """
-    return "self_ms" if row.get("self_ms") is not None else "total_ms"
+# Importable from here for one release more (#992): `to_markdown` and
+# `to_json` live in render.py now, as `merge_rows`, imported above, in merge.py.
+from .render import to_json as to_json, to_markdown as to_markdown
 
 
 def build(
@@ -103,12 +42,24 @@ def build(
     environment: dict[str, Any] | None = None,
     markers: dict[str, Any] | None = None,
     scenario: str | None = None,
+    budget_ms: float | None = None,
+    recording: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """`absent` — shipped detectors this config left out. See `to_markdown`.
+
+    `recording` — how the trace was recorded (recording.py): what it asked
+    the device for, and what `collect` kept beside it. `compare` sets the
+    two sides' against each other. A report written before it existed has
+    none, which `compare` reads as "cannot be checked".
 
     `scenario` — which of the config's scenarios the window is, so that a
     report says what it measured and `compare` can refuse two of them. A
     report written before it existed has none.
+
+    `budget_ms` — what that scenario is allowed to take, from the config's
+    `scenario.budget_ms`, so that a reader of the report alone can set the
+    window against it (`plain.verdict`). None when the config sets none; a
+    report written before it existed has no such key, which reads the same.
 
     `environment` — the platform state every duration below is conditional on.
     Optional because a report can be built from a trace recorded before those
@@ -121,13 +72,16 @@ def build(
     """
     fired = [r for r in results if r["rows"]]
     return {
-        "schema": 1,
+        # Shared with the reader, which says when it goes up (`files`).
+        "schema": files.REPORT_SCHEMA,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "trace": trace,
         "scenario": scenario,
+        "budget_ms": budget_ms,
         "toolchain": toolchain or {},
         "window": window,
         "environment": environment or {},
+        "recording": recording,
         "markers": markers or {"prefix": None, "globs": [], "rows": [], "absent": []},
         "summary": {
             "detectors_run": len(results),
@@ -137,10 +91,6 @@ def build(
         },
         "detectors": results,
     }
-
-
-def _rank(row: dict[str, Any]) -> float:
-    return row.get(metric_of(row)) or 0.0
 
 
 def identity_of(detector: dict[str, Any]) -> tuple[str, ...]:
@@ -195,6 +145,17 @@ def _merge_budget(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
     shares = [b["accounted_pct"] for b in budgets
               if b.get("accounted_pct") is not None]
     out["accounted_pct"] = round(median(shares), 1) if shares else None
+    # A launch window's stretch before the app's process existed (launch.py).
+    late = [b["before_process_ms"] for b in budgets
+            if b.get("before_process_ms") is not None]
+    if late:
+        out["before_process_ms"] = round(median(late), 2)
+    # A main thread's sleep from before the recording to its first wake
+    # (analyze.py, #1310). A run without the key had none: zero in the
+    # median, as its share in `accounted_pct` is of a window it all saw.
+    if any(b.get("asleep_before_ms") for b in budgets):
+        out["asleep_before_ms"] = round(
+            median([b.get("asleep_before_ms") or 0.0 for b in budgets]), 2)
     covered = [b for b in budgets if b.get("in_rows_pct") is not None]
     if covered:
         out["in_rows_ms"] = round(median([b["in_rows_ms"] for b in covered]), 2)
@@ -203,8 +164,76 @@ def _merge_budget(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
         out["in_rows_uncounted"] = sorted(
             {d for b in covered for d in b.get("in_rows_uncounted") or []})
     out["runs"] = f"{len(budgets)}/{len(reports)}"
+    # What the main thread ran, function by function, run by run (#1065).
+    functions = stacks_mod.merge_functions([b.get("functions") for b in budgets])
+    if functions is not None:
+        out["functions"] = functions
     return out
 
+
+
+# How many stretches of the main thread's idle a report keeps, the longest
+# (`analyze._main_thread_idle`); the page shows fewer (`render.IDLE_SHOWN`),
+# and the merge of a set reads every repeat's.
+IDLE_KEPT = 10
+
+
+def _merge_idle(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The main thread's idle at its message queue across repeats (#1030).
+
+    `ms` is the median, like a bucket of the budget. A stretch is one when
+    the repeats agree on what ended it: the slice the main thread woke for
+    and what woke it, the waking thread of the app or the other process by
+    name. Its numbers are medians over the repeats that had it, and `runs`
+    says how many of those that hold an account of idle did; the slice
+    before it is the one most of them name. The stretches kept are the ones
+    that held the most idle summed over the repeats, so one found in every
+    repeat ranks above a longer one found once, and they stay in time order.
+    Two of a repeat's stretches that agree are added up.
+    """
+    found = [r["window"]["idle"] for r in reports if (r.get("window") or {}).get("idle")]
+    if not found:
+        return None
+    groups: dict[tuple[str, str, str], dict[int, list[dict[str, Any]]]] = {}
+    for run, idle in enumerate(found):
+        for stretch in idle.get("stretches") or []:
+            waker = stretch.get("waker") or {}
+            who = (waker.get("thread") if stretch.get("woken_by") == "app"
+                   else waker.get("process")) or ""
+            key = (stretch.get("until") or "", stretch.get("woken_by") or "", who)
+            groups.setdefault(key, {}).setdefault(run, []).append(stretch)
+    merged = []
+    for key, by_run in groups.items():
+        runs = [sorted(by_run[r], key=lambda s: s["at_ms"]) for r in sorted(by_run)]
+        ms = [sum(s["ms"] for s in run) for run in runs]
+        befores: dict[str, int] = {}
+        threads: dict[str, int] = {}
+        for run in runs:
+            name = run[0].get("after")
+            if name:
+                befores[name] = befores.get(name, 0) + 1
+            thread = (run[0].get("waker") or {}).get("thread")
+            if thread:
+                threads[thread] = threads.get(thread, 0) + 1
+        first = runs[0][0]
+        entry: dict[str, Any] = {
+            "at_ms": round(median([run[0]["at_ms"] for run in runs]), 2),
+            "ms": round(median(ms), 2),
+            "span_ms": round(median([sum(s["span_ms"] for s in run) for run in runs]), 2),
+            "after": min(befores, key=lambda n: (-befores[n], n)) if befores else None,
+            "until": key[0] or None,
+            "woken_by": key[1],
+        }
+        if first.get("waker"):
+            entry["waker"] = dict(first["waker"])
+            if threads:
+                entry["waker"]["thread"] = min(threads, key=lambda n: (-threads[n], n))
+        entry["runs"] = f"{len(runs)}/{len(found)}"
+        merged.append((-sum(ms), key, entry))
+    merged.sort(key=lambda m: (m[0], m[1]))
+    kept = sorted((m[2] for m in merged[:IDLE_KEPT]), key=lambda e: (e["at_ms"], e["until"] or ""))
+    return {"ms": round(median([i.get("ms") or 0.0 for i in found]), 2), "stretches": kept,
+            "runs": f"{len(found)}/{len(reports)}"}
 
 
 def _merge_crowding(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -213,13 +242,114 @@ def _merge_crowding(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
              if (r.get("window") or {}).get("crowding")]
     if not found:
         return None
-    return {
+    out = {
         "threads": round(median([c["threads"] for c in found])),
         "cores": max(c["cores"] for c in found),
         "peak": round(median([c["peak"] for c in found])),
         "above_cores_ms": round(median([c["above_cores_ms"] for c in found]), 2),
         "runs": f"{len(found)}/{len(reports)}",
     }
+    # Other processes' share: the median, like the rest, and the processes
+    # by theirs. Copied whole from the repeat where others took most, the
+    # names were that one repeat's: an app that led in one repeat of eight,
+    # with system_server first in the other seven, was the one the warning
+    # sent the reader to close, beside a share that was not part of the
+    # median printed with it (#710).
+    outside = [c["outside"] for c in found if c.get("outside")]
+    if outside:
+        worst = max(outside, key=lambda o: o.get("pct") or 0)
+        out["outside"] = {
+            "pct": round(median([o["pct"] for o in outside]), 1),
+            "pct_max": worst.get("pct"),
+            "top": _merge_outside_top([o.get("top") or [] for o in outside]),
+            "runs": f"{len(outside)}/{len(reports)}",
+        }
+        # What the processes that draw the app took, kept apart from it (#914).
+        platform = [o["platform_pct"] for o in outside if o.get("platform_pct") is not None]
+        if platform:
+            out["outside"]["platform_pct"] = round(median(platform), 1)
+    return out
+
+
+def _merge_outside_top(tops: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """The processes that took the CPUs across repeats, each by the median
+    of its share over every repeat: zero where it was not among a repeat's
+    largest. Most first, as many as one repeat lists."""
+    seen: dict[tuple[Any, Any], dict[str, Any]] = {}
+    shares: dict[tuple[Any, Any], list[float]] = {}
+    for at, top in enumerate(tops):
+        for p in top:
+            key = (p.get("name"), p.get("uid"))
+            seen.setdefault(key, dict(p))
+            seen[key]["processes"] = max(seen[key].get("processes") or 1,
+                                         p.get("processes") or 1)
+            shares.setdefault(key, [0.0] * len(tops))[at] = p.get("pct") or 0.0
+    merged = [{**seen[k], "pct": round(median(v), 1)} for k, v in shares.items()]
+    merged.sort(key=lambda p: (-p["pct"], str(p.get("name"))))
+    return merged[:max((len(t) for t in tops), default=0)]
+
+
+def _merge_frames(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The frames drawn in the window across repeats: the median, and each run's.
+
+    The frames the app made late (`late`) the same way, with each run's in
+    `late_values` in the order of `values`, so that a run's late frames are
+    read against its own: the share of each run is what `compare --plain`
+    judges a frame-paced scenario by (#586). Left out when a repeat does not
+    say, rather than counted as none.
+    """
+    drawn = [f for r in reports
+             if (f := (r.get("window") or {}).get("frames")) and f.get("count") is not None]
+    if not drawn:
+        return None
+    counts = [f["count"] for f in drawn]
+
+    def whole(values: list) -> float:
+        mid = median(values)
+        return int(mid) if mid == int(mid) else round(mid, 1)
+
+    out = {"count": whole(counts), "values": counts, "runs": f"{len(counts)}/{len(reports)}"}
+    late = [f.get("late") for f in drawn]
+    if all(isinstance(n, int) for n in late):
+        out["late"], out["late_values"] = whole(late), late
+    unjudged = _merge_unjudged([f.get("unjudged") or [] for f in drawn], whole)
+    if unjudged:
+        out["unjudged"] = unjudged
+    return out
+
+
+def _merge_unjudged(runs: list[list[dict[str, Any]]], whole) -> list[dict[str, Any]]:
+    """The surfaces the timeline does not hold, across the repeats (#1011):
+    per surface, the median of what it presented and of what the timeline
+    held of it, each repeat's in `values`, none in a repeat that did not list
+    it, and in how many it was listed. A surface is one by its name with the
+    runtime's numbers folded, as a row is (`names.runtime_name`): an identity
+    hash in a name is a new one in every process, and one window listed by
+    0.19.0 was five surfaces of a set of five, each in one repeat and 0 frames
+    by the median (#1107). Two of one repeat's that fold to one name are
+    added up. The name, the thread and the call are the first repeat's that
+    listed it: a thread the app did not name is `Thread-18` in one start and
+    `Thread-19` in the next."""
+    by_surface: dict[str, list[dict[str, Any] | None]] = {}
+    for at, listed in enumerate(runs):
+        for s in listed:
+            seen = by_surface.setdefault(names_mod.runtime_name(s["surface"]),
+                                         [None] * len(runs))
+            if seen[at]:
+                s = {**seen[at], "presents": seen[at]["presents"] + s["presents"],
+                     "judged": (seen[at].get("judged") or 0) + (s.get("judged") or 0)}
+            seen[at] = s
+    out = []
+    for seen in by_surface.values():
+        first = next(s for s in seen if s)
+        presents = [s["presents"] if s else 0 for s in seen]
+        out.append({"surface": first["surface"], "thread": first.get("thread"),
+                    "call": first.get("call"),
+                    "presents": whole(presents), "values": presents,
+                    "judged": whole([(s.get("judged") or 0) if s else 0 for s in seen]),
+                    "runs": f"{sum(1 for s in seen if s)}/{len(runs)}"})
+    out.sort(key=lambda s: (-s["presents"], s["surface"]))
+    return out
 
 
 def _merge_startup(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -229,19 +359,27 @@ def _merge_startup(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
     one every repeat agrees on, or all of them named: a set that mixes cold
     starts with warm ones is two measurements, and a median over both is
     neither.
+
+    Each repeat's own numbers stay beside the medians, in the order of
+    `traces`, so that `compare` can ask of the startup what it asks of a
+    row (#532): `values` its length in each repeat that had one, and
+    `reason_values` each reason's, a reason the repeat did not have as 0.
     """
     found = [r["window"]["startup"] for r in reports
              if (r.get("window") or {}).get("startup")]
     if not found:
         return None
     names = sorted({name for s in found for name in s.get("reasons") or {}})
-    reasons = {name: round(median([(s.get("reasons") or {}).get(name, 0.0) for s in found]), 2)
-               for name in names}
+    each = {name: [(s.get("reasons") or {}).get(name, 0.0) for s in found] for name in names}
+    reasons = {name: round(median(values), 2) for name, values in each.items()}
     types = sorted({s.get("type") or "unknown" for s in found})
+    order = sorted(reasons, key=lambda name: (-reasons[name], name))
     out: dict[str, Any] = {
         "type": types[0] if len(types) == 1 else " and ".join(types),
         "dur_ms": round(median([s["dur_ms"] for s in found]), 2),
-        "reasons": dict(sorted(reasons.items(), key=lambda kv: (-kv[1], kv[0]))),
+        "values": [s["dur_ms"] for s in found],
+        "reasons": {name: reasons[name] for name in order},
+        "reason_values": {name: each[name] for name in order},
     }
     for key in ("from_window_start_ms", "from_window_end_ms", "in_window_ms"):
         out[key] = round(median([s.get(key) or 0.0 for s in found]), 2)
@@ -309,12 +447,69 @@ def _merge_environment(reports: list[dict[str, Any]]) -> dict[str, Any]:
             "available_mb_min": min(avail) if avail else None,
             "major_faults": round(median(faults)) if faults else None,
         }
+    out["cores"] = _merge_cores([e.get("cores") for e in envs])
+    out["cooldown"] = _merge_cooldown([e.get("cooldown") for e in envs])
     out["sampling"] = _merge_sampling([e.get("sampling") for e in envs])
     out["compose_names"] = _merge_compose_names([e.get("compose_names") for e in envs])
+    out["recomposition_tracing"] = _merge_recomposition([e.get("recomposition_tracing")
+                                                         for e in envs])
     out["compile"] = _merge_compile([e.get("compile") for e in envs])
+    out["debuggable"] = _merge_debuggable([e.get("debuggable") for e in envs])
+    emulator = _merge_emulator([e.get("emulator") for e in envs])
+    if emulator is not None:
+        out["emulator"] = emulator
+    matched = _merge_process_matched([e.get("process_matched") for e in envs])
+    if matched:
+        out["process_matched"] = matched
     out["missing"] = sorted(k for k in ("cpu", "thermal", "memory")
                             if out[k] is None)
     return out
+
+
+def _merge_emulator(said: list[Any]) -> bool | None:
+    """Whether the set was recorded on an emulator (#1390): True when any
+    repeat was, since one such repeat is enough to make the set's numbers
+    the host's; False when every repeat says it was not; None when one says
+    nothing, as a trace recorded before `collect` kept it."""
+    if any(v is True for v in said):
+        return True
+    if said and all(v is False for v in said):
+        return False
+    return None
+
+
+def _merge_process_matched(said: list[Any]) -> str | None:
+    """How the app's process was found where the mask matched none, as the
+    repeats say it: each distinct sentence once, in sorted order, and how
+    many of the repeats it holds for when not all. None when every repeat's
+    process matched the mask, and the key is then left out of the report."""
+    notes = [s for s in said if isinstance(s, str) and s]
+    if not notes:
+        return None
+    out = "; ".join(sorted(set(notes)))
+    return out if len(notes) == len(said) else f"{out}, in {len(notes)} of {len(said)} recordings"
+
+
+def _merge_cooldown(blocks: list[dict[str, Any] | None]) -> dict[str, Any] | None:
+    """`runner.cooldown` across the repeats, as `collect` kept it beside the set.
+
+    `{"on": True, "max_c", "sensor", "before_c_max"}` when every repeat waited
+    for it, `{"on": False}` when collect recorded every one with it off, and
+    None when any repeat has no record or the repeats differ: then the report
+    cannot say how the set was cooled (#522).
+    """
+    if not blocks or any(not isinstance(b, dict) for b in blocks):
+        return None
+    on = [b for b in blocks if b.get("on")]
+    if not on:
+        return {"on": False}
+    if len(on) < len(blocks):
+        return None
+    limits = [b["max_c"] for b in on if isinstance(b.get("max_c"), (int, float))]
+    before = [b["before_c"] for b in on if isinstance(b.get("before_c"), (int, float))]
+    return {"on": True, "max_c": max(limits) if limits else None,
+            "sensor": on[0].get("sensor"),
+            "before_c_max": max(before) if before else None}
 
 
 def _merge_compile(blocks: list[dict[str, Any] | None]) -> dict[str, Any] | None:
@@ -355,28 +550,70 @@ def _merge_compile(blocks: list[dict[str, Any] | None]) -> dict[str, Any] | None
     }
 
 
-def short_runs(runs: Any) -> tuple[int, int] | None:
-    """`(k, n)` from a `runs` field such as `"1/5"`, when k is short of n."""
-    try:
-        k, n = (int(x) for x in str(runs).split("/"))
-    except ValueError:
+def _merge_cores(blocks: list[dict[str, Any] | None]) -> dict[str, Any] | None:
+    """The app's CPU time by kind of core across repeats: per kind, the median
+    share with the lowest and the highest beside it, as the clock keeps its
+    spread, and the median of the rest. `runs` counts the repeats whose trace
+    said which cores were which; a set recorded half before `collect` asked
+    for the topology has it from the other half alone."""
+    known = [b["kinds"] for b in blocks if isinstance(b, dict) and b.get("kinds")]
+    if not known:
         return None
-    return (k, n) if k < n else None
+    kinds: dict[str, Any] = {}
+    for kind in CORE_KINDS:
+        each = [k[kind] for k in known if kind in k]
+        if not each:
+            continue
+
+        def mid(key: str, each=each) -> float | None:
+            got = [e[key] for e in each if e.get(key) is not None]
+            return round(median(got), 2) if got else None
+        shares = [e["app_pct"] for e in each if e.get("app_pct") is not None]
+        kinds[kind] = {
+            "cpus": max(e["cpus"] for e in each),
+            "app_ms": mid("app_ms"),
+            "app_pct": round(median(shares), 1) if shares else None,
+            "app_pct_min": min(shares) if shares else None,
+            "app_pct_max": max(shares) if shares else None,
+            "busy_pct": mid("busy_pct"),
+        }
+    return {"kinds": kinds, "runs": f"{len(known)}/{len(blocks)}"}
 
 
 def _merge_compose_names(blocks: list[dict[str, Any] | None]) -> dict[str, Any] | None:
     """Composable names across repeats: the median calls of the runs that had
     any, and how many runs that was — a set half recorded with names has the
-    SDK's cost in its spread, as a half-sampled one has the sampler's."""
+    SDK's cost in its spread, as a half-sampled one has the sampler's. And
+    the library they came through, where the runs say."""
     seen = [b for b in blocks if b]
     if not seen:
         return None
     named = [b for b in seen if b.get("calls")]
-    return {
+    out = {
         "asked": any(b.get("asked") for b in seen),
         "calls": round(median([b["calls"] for b in named])) if named else 0,
         "runs": f"{len(named)}/{len(blocks)}",
     }
+    # What they came through (#1385): one library, or both, joined, for a
+    # set assembled from rounds of two builds.
+    libraries = sorted({b["library"] for b in named if b.get("library")})
+    if libraries:
+        out["library"] = " and ".join(libraries)
+    return out
+
+
+def _merge_recomposition(blocks: list[dict[str, Any] | None]) -> dict[str, Any] | None:
+    """Recomposition tracing across repeats (#1386): the median of each count
+    over the runs it wrote anything in, and how many runs those were. A set
+    with it in some repeats only has its cost in some of its numbers, and
+    `compare` refuses it against a set without it as it refuses a whole one."""
+    seen = [b for b in blocks if b]
+    if not seen:
+        return None
+    out: dict[str, Any] = {k: round(median([b.get(k) or 0 for b in seen]))
+                           for k in ("groups", "writes", "invalidations")}
+    out["runs"] = f"{len(seen)}/{len(blocks)}"
+    return out
 
 
 def _merge_sampling(samplings: list[dict[str, Any] | None]) -> dict[str, Any] | None:
@@ -421,78 +658,118 @@ def _merge_sampling(samplings: list[dict[str, Any] | None]) -> dict[str, Any] | 
     return merged
 
 
-def merge_rows(per_run: list[list[dict[str, Any]]], identity: tuple[str, ...],
-               total: int) -> list[dict[str, Any]]:
-    """The rows of one detector across its repeats, folded to one row per identity.
+# Where `analyze` hands the merge the rows a detector with `@fires` measured
+# and its predicate did not pass (#832). Never written to a report either:
+# the merge reads them with the rows shown, as one measurement, and writes
+# what fired in no repeat to `below`.
+UNDER_ROWS = "under_rows"
+# Under this much of its metric a row a detector measured and did not show
+# is not kept: absent means "under it in every repeat", the same on both
+# sides of a comparison. Measured on ten real launch traces with every
+# threshold open: 1,466 rows a trace with no floor, 136 at 1 ms (20 KB of
+# JSON), 66 at 5 ms; a report showed about 18.
+FLOOR_MS = 1.0
 
-    `per_run` is one list of rows per repeat, in report order. The repeat's
-    index is what the `runs` column counts, and counting rows instead of
-    repeats is how a detector with two rows per run once printed "6/3".
+
+
+def _placed(det: dict[str, Any], run: int) -> dict[str, Any]:
+    """One repeat's entry of a detector, each row's place on the timeline
+    stamped with the repeat it is in: its index in `traces` (#132). The rows
+    under the bar too: the merge takes a row's place from the repeat whose
+    longest it is, shown there or not.
+
+    A copy, and the rows that carry a place copies of their own: a report
+    handed to the merge is not written into, whoever else reads it.
     """
-    groups: dict[tuple, list[tuple[int, dict]]] = {}
-    for i, rows in enumerate(per_run):
-        for row in rows:
-            groups.setdefault(tuple(row.get(c) for c in identity),
-                              []).append((i, row))
+    def stamped(rows: Any) -> Any:
+        if not isinstance(rows, list) or not any(
+                isinstance(r, dict) and isinstance(r.get(AT), dict) for r in rows):
+            return rows
+        return [{**r, AT: {**r[AT], "run": run}}
+                if isinstance(r, dict) and isinstance(r.get(AT), dict) else r for r in rows]
 
-    out = []
-    for key, seen in groups.items():
-        found = [r for _, r in seen]
-        row: dict[str, Any] = dict(zip(identity, key, strict=True))
-        row["runs"] = f"{len({i for i, _ in seen})}/{total}"
-        spread = {}
-        for col in NUMERIC:
-            values = [f[col] for f in found
-                      if f.get(col) is not None]
-            if not values:
-                continue
-            mid = round(median(values), 2)
-            # The median of an even number of counts is the mean of the middle
-            # two, a float even when the two are equal: two repeats of one
-            # trace printed `N 6.0` where one printed `6`. A whole one stays
-            # whole; one between two counts keeps its half.
-            row[col] = int(mid) if col == "count" and mid == int(mid) else mid
-            if col in SPREAD:
-                # In report order, and only the repeats where this row was
-                # found at all — which is what the `runs` column counts.
-                kept = [round(v, 2) for v in values]
-                spread[col] = {
-                    "min": round(min(values), 2),
-                    "max": round(max(values), 2),
-                    "values": kept,
-                }
-                # The smallest move `compare` could call real in this row,
-                # against as many runs spread the same way. From the values
-                # as kept, so the report and a later comparison agree.
-                reach = stats.resolves(kept)
-                if reach is not None:
-                    spread[col]["resolves_ms"] = reach
-                    spread[col]["resolves_pct"] = (
-                        round(reach / row[col] * 100, 1) if row[col] else None)
-        if spread:
-            row["spread"] = spread
-        # Evidence comes from the worst repeat: that is where it says most.
-        # Unless it is part of what names the row, in which case it is the
-        # same in every repeat by construction and already set above.
-        worst = max(found, key=_rank)
-        # Unless it is a repeat whose sampler lost the process, while the
-        # others got stacks: its evidence would say nothing ran that anyone
-        # could name. On a device one recording of six lost every stack, and
-        # for a thread it happened to be the worst in, the merged row said
-        # "none with a stack" over five repeats that named the work. The worst
-        # of the repeats with stacks speaks for the row then.
-        stacked = [f for f in found if (f.get("stacks") or {}).get("with_stack")]
-        if stacked and not (worst.get("stacks") or {}).get("with_stack"):
-            worst = max(stacked, key=_rank)
-        if "detail" not in identity and worst.get("detail") is not None:
-            row["detail"] = worst["detail"]
-        # What the samples named goes with the evidence that quotes it: from
-        # one repeat, the same one, or the row would name functions in one
-        # place and other shares of them in the other.
-        if worst.get("stacks") is not None:
-            row["stacks"] = worst["stacks"]
-        out.append(row)
-    return sorted(out, key=_rank, reverse=True)
+    out = dict(det)
+    for key in ("rows", UNDER_ROWS):
+        if key in out:
+            out[key] = stamped(out[key])
+    return out
+
+
+def _merge_detector(runs: list[dict[str, Any]], identity: tuple[str, ...],
+                    total: int, *, counts: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """One detector's rows over its repeats, and its `below`.
+
+    A detector with `@fires` handed every row it measured, shown or not
+    (`UNDER_ROWS`): they are merged as one measurement, and a row is shown
+    where it fired in some repeat (#832). What fired in none is its `below`,
+    every row of it at least `FLOOR_MS`, for `compare` to look a row up in
+    that the other side shows (#715). A detector without `@fires`, one a
+    project wrote itself, shows every row its query returns and has none.
+
+    `counts` keeps each run's `count` beside the times, for a detector whose
+    count is calls (`@calls`), as the markers table keeps it.
+    """
+    if any(UNDER_ROWS in run for run in runs):
+        per_run = [[{**r, _OVER: True} for r in run.get("rows") or []]
+                   + [{**r, _OVER: False} for r in run.get(UNDER_ROWS) or []]
+                   for run in runs]
+        shown: list[dict[str, Any]] = []
+        under: list[dict[str, Any]] = []
+        for row in merge_rows(per_run, identity, total, counts=counts):
+            if not row.pop(_OVER, False):
+                # A row under the bar is looked up by `compare`, and opened
+                # from no link (#132).
+                row.pop(AT, None)
+                under.append(row)
+            else:
+                shown.append(row)
+        return shown, {"floor_ms": FLOOR_MS, "rows": under}
+    return merge_rows([run.get("rows") or [] for run in runs], identity, total, counts=counts), None
+
+
+# What an open marker's number is raised to, to see whether a merged number
+# depends on it. Larger than any duration a trace can hold.
+_UNBOUNDED = 1e12
+
+
+def _merged_floors(sections: list[dict[str, Any]], rows: list[dict[str, Any]],
+                   total: int) -> None:
+    """Which merged numbers of a marker are floors, from the repeats it was open in.
+
+    A marker that never closed in one repeat ran there to the end of the
+    window, so that repeat's number is a floor: the real one is that or more.
+    Whether the merged number is a floor too depends on where it sits. With
+    14 closed runs around 1.7 s and one open at 6.1 s, the median is the
+    same whatever the open run really took, and printing it as `≥` called a
+    measurement a bound (#513). So the merge is done again with every open
+    run's numbers raised as far as they go: a merged number that moves is a
+    floor, one that does not is exact.
+
+    `unfinished_runs` counts the repeats it was open in; `unfinished` and
+    `floors` say which numbers are floors, for the `≥` in the table.
+    """
+    opened: dict[str, list[dict[str, Any]]] = {}
+    for section in sections:
+        for row in section.get("rows") or []:
+            if row.get("unfinished"):
+                opened.setdefault(row["location"], []).append(row)
+    if not opened:
+        return
+    raised = [[{**r, **{c: _UNBOUNDED for c in _FLOORED if r.get(c) is not None}}
+               if r.get("unfinished") else r for r in section.get("rows") or []]
+              for section in sections]
+    upper = {r["location"]: r for r in merge_rows(raised, ("location",), total)}
+    for row in rows:
+        runs = opened.get(row["location"])
+        if not runs:
+            continue
+        row["unfinished_runs"] = f"{len(runs)}/{total}"
+        row["open_ms"] = [r.get("total_ms") for r in runs]
+        floors = [c for c in _FLOORED if row.get(c) is not None
+                  and upper[row["location"]].get(c) != row[c]]
+        if floors:
+            row["unfinished"] = True
+            row["floors"] = floors
 
 
 def _merge_markers(reports: list[dict[str, Any]], total: int) -> dict[str, Any]:
@@ -505,27 +782,180 @@ def _merge_markers(reports: list[dict[str, Any]], total: int) -> dict[str, Any]:
     sections = [r.get("markers") or {} for r in reports]
     head = next((s for s in sections if s), {})
     seen = {row["location"] for s in sections for row in s.get("rows") or []}
-    rows = merge_rows([s.get("rows") or [] for s in sections], ("location",), total)
-    # A marker that never closed in any repeat stays a floor in the merge.
-    open_in = {row["location"] for s in sections for row in s.get("rows") or []
-               if row.get("unfinished")}
+    rows = merge_rows([s.get("rows") or [] for s in sections], ("location",), total,
+                      counts=True)
+    _merged_floors(sections, rows, total)
+    # Where each temporary marker sat, by the median of the repeats it was
+    # found in, as every number of its row is.
     for row in rows:
-        if row["location"] in open_in:
-            row["unfinished"] = True
+        per_run = [r.get("parents") or {} for s in sections for r in s.get("rows") or []
+                   if r["location"] == row["location"]]
+        names = sorted({name for p in per_run for name in p})
+        if names:
+            row["parents"] = dict(sorted(
+                ((name, round(median([p.get(name, 0.0) for p in per_run]), 2))
+                 for name in names), key=lambda kv: (-kv[1], kv[0])))
     merged = {
         "prefix": head.get("prefix"),
         "globs": head.get("globs") or [],
         "rows": rows,
         "absent": [g for g in head.get("globs") or []
                    if g in set(head.get("absent") or []) and not any(
-                       fnmatch.fnmatchcase(n, g) for n in seen)],
+                       names_mod.matches(n, g) for n in seen)],
     }
     # The prefixed names any repeat held, the window or not. Only when every
     # repeat says: one read back from before the key would count as holding
     # none, and the markers in the code as missing from it.
     if sections and all("in_trace" in s for s in sections):
         merged["in_trace"] = sorted({n for s in sections for n in s["in_trace"]})
+    # Temporary markers in some repeats and not others: the set is two rounds,
+    # one with them and one without, merged as repeats (#584). The slices they
+    # sit in had their self time measured two ways, and a median over both is
+    # neither.
+    prefix = head.get("prefix")
+    mixed = [{"location": row["location"], "runs": row["runs"],
+              "parents": list(row.get("parents") or {})}
+             for row in rows
+             if prefix and str(row["location"]).startswith(prefix)
+             and short_runs(row.get("runs"))]
+    if mixed:
+        merged["mixed"] = mixed
     return merged
+
+
+# The slice names of the window, for `compare` to set against another set's
+# (#610). `analyze_trace` hands the merge every name of each repeat under
+# NAMES_ALL; the merge keeps SLICE_NAMES and takes the rest out.
+NAMES_ALL = "names_all"
+SLICE_NAMES = "slice_names"
+# The least a name takes a run, the median over the runs it is in, to be
+# kept with its numbers. A JIT compilation of one method takes a few ms, and
+# it is there or not whatever it took.
+NAMES_FLOOR_MS = 1.0
+# How a name is held in `seen`: the first four bytes of its SHA-1.
+NAMES_HASH = "sha1:4"
+
+
+def name_digest(name: str) -> bytes:
+    """A name as `seen` holds it, see `_merge_names`."""
+    return hashlib.sha1(name.encode("utf-8")).digest()[:4]
+
+
+def names_seen(section: dict[str, Any]) -> set[bytes] | None:
+    """Every name a `slice_names` section saw, as `name_digest` gives it;
+    None for a section that holds them some other way."""
+    if section.get("hash") != NAMES_HASH:
+        return None
+    raw = base64.b64decode(section.get("seen") or "")
+    return {raw[i:i + 4] for i in range(0, len(raw), 4)}
+
+
+def names_rows(section: dict[str, Any]) -> list[dict[str, Any]]:
+    """The names a `slice_names` section kept with their numbers."""
+    packed = section.get("rows_gz")
+    if not packed:
+        return []
+    return json.loads(gzip.decompress(base64.b64decode(packed)))
+
+
+def _merge_names(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The slice names of the window across the repeats, for `compare` (#610).
+
+    A slice no detector reads never reaches a comparison, however clearly it
+    tells the two builds apart, and a name that is in every run of one side
+    and in no run of the other is that: a method JIT-compiled only after it
+    became hot, a section, a binder call or a thread that only one build
+    has. Two sets of `echolot names` set against each other by hand in a
+    script found such a method behind a busy loop no row showed.
+
+    Two things are kept, and both are needed: `compare` reads one side's
+    names against the other's runs.
+
+      rows_gz  the names in all runs but one or more of this set, at least
+               NAMES_FLOOR_MS a run by the median of the runs it is in: what
+               the comparison can list, with its numbers (`names_rows`).
+               All but one, not all: how many runs `compare` asks for is its
+               own rule.
+      seen     every name any run held, whatever it took, as the first four
+               bytes of its SHA-1, sorted (`names_seen`): what the other
+               side's names are looked up in. With a floor here, a name both
+               sides have would read as one side's wherever the other ran it
+               under the floor. A name not in `seen` was in no run; two
+               names share four bytes about once in four billion, and then
+               a name is missed, never made up.
+
+    Both packed in base64, the rows as gzipped JSON. Ten cold starts of a
+    busy app held 17,753 names in the window and kept 946 of them, and as
+    JSON those rows alone were 228 KB beside the 285 KB of the rest of a
+    report that exists to stay small. Packed, rows and `seen` are 133 KB,
+    and `compare` is their reader; what one trace holds is what `echolot
+    names` prints.
+
+    Names are folded by `names.slice_across_builds`. None when a repeat has no names: a
+    report written before the section existed, or one whose query failed.
+    The other side then cannot be read against it, which is not "none".
+    """
+    found_by_run = [r.pop(NAMES_ALL, None) for r in reports]
+    if not found_by_run or any(f is None for f in found_by_run):
+        return None
+    total = len(found_by_run)
+    least = max(1, total - 1)
+    union: set[str] = set().union(*found_by_run)
+    rows = []
+    for name in union:
+        found = [run[name] for run in found_by_run if name in run]
+        if len(found) < least:
+            continue
+        ms = round(median(f["total_ms"] for f in found), 2)
+        if ms < NAMES_FLOOR_MS:
+            continue
+        threads = sorted({t for f in found for t in f["threads"]})
+        rows.append({
+            "name": name,
+            "runs": f"{len(found)}/{total}",
+            "total_ms": ms,
+            "max_ms": max(f["max_ms"] for f in found),
+            "threads": ", ".join(threads[:3]) + (
+                f" +{len(threads) - 3}" if len(threads) > 3 else ""),
+        })
+    rows.sort(key=lambda r: (-r["total_ms"], r["name"]))
+    # No time in the gzip header: the same names make the same report.
+    packed = gzip.compress(json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
+                           .encode("utf-8"), compresslevel=9, mtime=0)
+    return {
+        "runs": total,
+        "floor_ms": NAMES_FLOOR_MS,
+        "names": len(union),
+        "kept": len(rows),
+        "rows_gz": base64.b64encode(packed).decode("ascii"),
+        "hash": NAMES_HASH,
+        "seen": base64.b64encode(b"".join(sorted(name_digest(n) for n in union))).decode("ascii"),
+    }
+
+
+def _merge_drawn(reports: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The frames the app drew, across the repeats: the median, and in how many
+    of the repeats that could tell it drew none (#536)."""
+    counts = [d["count"] for d in ((r.get("window") or {}).get("drawn") for r in reports)
+              if isinstance(d, dict) and isinstance(d.get("count"), int)]
+    if not counts:
+        return None
+    return {"count": round(median(counts)), "none": sum(1 for c in counts if c == 0),
+            "runs": len(counts)}
+
+
+def _merge_boot_receivers(reports: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    """The app's `BOOT_COMPLETED` receivers across the repeats (#910): per
+    receiver, its median time over the repeats that ran it, the least and the
+    most, and in how many it ran."""
+    total = len(reports)
+    by_name: dict[str, list[float]] = {}
+    for r in reports:
+        for row in (r.get("window") or {}).get("boot_receivers") or []:
+            by_name.setdefault(row["name"], []).append(row["ms"])
+    return [{"name": name, "ms": round(median(ms), 2), "ms_min": min(ms), "ms_max": max(ms),
+             "runs": f"{len(ms)}/{total}"}
+            for name, ms in sorted(by_name.items())] or None
 
 
 def _merge_window_checks(reports: list[dict[str, Any]]) -> dict[str, Any]:
@@ -534,11 +964,12 @@ def _merge_window_checks(reports: list[dict[str, Any]]) -> dict[str, Any]:
     These fields are checks rather than measurements, and a check holds for
     the set only if it held in each repeat. Copied from the first repeat, a
     start anchor that missed in the third read `matches: 1`: that repeat's
-    window was the whole trace, its rows were in the medians, and the warning
+    window ran from the process's first slice, its rows were in the medians, and the warning
     that has to be shouted never was. So the worst case speaks: the fewest
     matches per anchor, with `missed` counting the repeats where it found
-    nothing; `opened_inside` from a repeat where it is material; and the
-    process names, when the repeats measured more than one.
+    nothing; `opened_inside` from a repeat where it is material; `lost_ends`
+    from the repeats that lost an end; and the process names, when the
+    repeats measured more than one.
     """
     total = len(reports)
     windows = [r.get("window") or {} for r in reports]
@@ -555,12 +986,45 @@ def _merge_window_checks(reports: list[dict[str, Any]]) -> dict[str, Any]:
         # of its trace, whichever repeat matched least.
         if any(a.get("unfinished") for a in anchors):
             worst["unfinished"] = True
+        # A window closed on a trampoline's frame in any repeat (#1441).
+        early = [a["trampoline"] for a in anchors if a.get("trampoline")]
+        worst.pop("trampoline", None)
+        if early:
+            worst["trampoline"] = launch_mod.merged_trampoline(early, total)
         out[key] = worst
     material = [w["opened_inside"] for w in windows
                 if (w.get("opened_inside") or {}).get("material")]
     if material:
         out["opened_inside"] = dict(max(material, key=lambda o: o.get("before_ms") or 0),
                                     runs=f"{len(material)}/{total}")
+    # What the traces lost the end of: the most any repeat lost, every name
+    # one of them lost, and in how many repeats. A frame lost in each of
+    # three recordings is one rule of the recording, said once (#1043).
+    lost = [w["lost_ends"] for w in windows if w.get("lost_ends")]
+    if lost:
+        out["lost_ends"] = {
+            "slices": max(x.get("slices") or 0 for x in lost),
+            "names": sorted({n for x in lost for n in x.get("names") or []}),
+            "states": max(x.get("states") or 0 for x in lost),
+            "runs": f"{len(lost)}/{total}"}
+        # The slices a thread died inside, the same way; the process died
+        # with them only if it did in every repeat that says so (#1071).
+        died = [x for x in lost if x.get("died")]
+        if died:
+            out["lost_ends"].update(
+                died=max(x["died"] for x in died),
+                died_names=sorted({n for x in died for n in x.get("died_names") or []}),
+                died_with=("process" if all(x.get("died_with") == "process" for x in died)
+                           else "thread"))
+    out.update(launch_mod.merged(windows, total))
+    # The app's process died and was started again inside a recording: the
+    # first repeat where it was, by its file, and in how many it was. Each
+    # repeat has pids of its own, and one of them is said in full.
+    restarted = [(r, w["restart"]) for r, w in zip(reports, windows, strict=True) if w.get("restart")]
+    if restarted:
+        first, restart = restarted[0]
+        out["restart"] = {**restart, "runs": f"{len(restarted)}/{total}",
+                          "trace": Path(str(first.get("trace") or "")).name}
     names = sorted({w["process"] for w in windows if w.get("process")})
     if len(names) > 1:
         out["processes"] = names
@@ -572,6 +1036,12 @@ def _merge_window_checks(reports: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def aggregate(reports: list[dict[str, Any]]) -> dict[str, Any]:
+    """The merged report (see `_merge_runs`), with its plain reading in it."""
+    from . import plain  # plain takes `metric_of` from this module
+    return plain.annotate(_merge_runs(reports))
+
+
+def _merge_runs(reports: list[dict[str, Any]]) -> dict[str, Any]:
     """Merges N repeats into a single report using the median.
 
     Median rather than mean: one outlier must not drag the conclusion along.
@@ -581,13 +1051,38 @@ def aggregate(reports: list[dict[str, Any]]) -> dict[str, Any]:
     "1/3" means you happened to catch it once, and those are different news even
     when the milliseconds match.
     """
+    names = _merge_names(reports)
     if len(reports) == 1:
+        for det in reports[0].get("detectors") or []:
+            # Through the merge, as the rows of a set go: one recording and a
+            # set of copies of it say the same of every row (#831). Where the
+            # one report used a path of its own, a pool's `threads` and the
+            # rows under the bar came out otherwise (#714, #845). It has no
+            # repeats to count or spread, so its rows keep neither.
+            rows, below = _merge_detector([_placed(det, 0)], identity_of(det), 1)
+            det.pop(UNDER_ROWS, None)
+            det["rows"] = [{k: v for k, v in row.items() if k not in ("runs", "spread")}
+                           for row in rows]
+            if below is not None and not det.get("error"):
+                det["below"] = below
+        if names is not None:
+            reports[0][SLICE_NAMES] = names
         return reports[0]
 
     total = len(reports)
     merged = dict(reports[0])
     merged["traces"] = [r["trace"] for r in reports]
+    # When each began, beside `traces` and in their order; the first's alone
+    # would read as the set's (#848).
+    merged.pop("recorded_at", None)
+    if any(r.get("recorded_at") for r in reports):
+        merged["recorded_at"] = [r.get("recorded_at") for r in reports]
     merged["runs"] = total
+    # A repeat's own section, when the repeats are reports read back, is of
+    # one run and not of the set.
+    merged.pop(SLICE_NAMES, None)
+    if names is not None:
+        merged[SLICE_NAMES] = names
 
     windows = [r["window"].get("duration_ms") for r in reports
                if r["window"].get("duration_ms") is not None]
@@ -596,17 +1091,28 @@ def aggregate(reports: list[dict[str, Any]]) -> dict[str, Any]:
         merged["window"]["duration_ms"] = round(median(windows), 2)
         merged["window"]["duration_ms_min"] = min(windows)
         merged["window"]["duration_ms_max"] = max(windows)
+        # Every repeat's window, in the order of `traces`: what `compare`
+        # tests the window's move with, as it tests a row's (#532). The
+        # median, shortest and longest alone could not say whether two sets
+        # differ by more than their own runs do.
+        merged["window"]["values"] = windows
         merged["window"]["main_thread"] = _merge_budget(reports)
+        merged["window"]["idle"] = _merge_idle(reports)
+        merged["window"]["critical_path"] = critical_mod.merge(reports)
         merged["window"]["crowding"] = _merge_crowding(reports)
+        merged["window"]["frames"] = _merge_frames(reports)
+        merged["window"]["drawn"] = _merge_drawn(reports)
+        merged["window"]["boot_receivers"] = _merge_boot_receivers(reports)
         merged["window"]["startup"] = _merge_startup(reports)
         merged["window"].update(_merge_window_checks(reports))
 
     merged["environment"] = _merge_environment(reports)
+    merged["recording"] = recording_mod.merge([r.get("recording") for r in reports])
 
     by_id: dict[str, list[dict]] = {}
-    for report in reports:
+    for i, report in enumerate(reports):
         for det in report["detectors"]:
-            by_id.setdefault(det["id"], []).append(det)
+            by_id.setdefault(det["id"], []).append(_placed(det, i))
 
     detectors = []
     for runs in by_id.values():
@@ -624,14 +1130,27 @@ def aggregate(reports: list[dict[str, Any]]) -> dict[str, Any]:
         # `1/3` when it had failed in the other two, and `1/3` means caught
         # once. How many failed is said beside the rows instead.
         ran = [run for run in runs if not run["error"]]
-        head["rows"] = merge_rows([run["rows"] for run in ran],
-                                  identity_of(head), len(ran)) if ran else []
+        head["rows"], below = (_merge_detector(ran, identity_of(head), len(ran),
+                                               counts=bool(head.get("calls")))
+                               if ran else ([], None))
+        head.pop(UNDER_ROWS, None)
+        if below is not None:
+            head["below"] = below
+        else:
+            head.pop("below", None)
         head["error"] = next((r["error"] for r in runs if r["error"]), None)
         if head["error"]:
             head["failed_runs"] = f"{len(runs) - len(ran)}/{len(runs)}"
+        # Did it look: checked only where every repeat held what it reads.
+        head.pop("checked", None)
+        head.pop("reason", None)
+        head.update(needs_mod.merged(runs))
         detectors.append(head)
 
     merged["detectors"] = detectors
+    # Whether the runs were alike, read off the rows just merged (#508).
+    from . import drift
+    merged["drift"] = drift.of(merged)
     merged["markers"] = _merge_markers(reports, total)
     fired = [d for d in detectors if d["rows"]]
     merged["summary"] = {
@@ -643,1039 +1162,6 @@ def aggregate(reports: list[dict[str, Any]]) -> dict[str, Any]:
         "absent_ids": (reports[0]["summary"] or {}).get("absent_ids") or [],
     }
     return merged
-
-
-def to_json(report: dict[str, Any]) -> str:
-    return json.dumps(report, ensure_ascii=False, indent=2)
-
-
-def _traces_line(traces: list[str], limit: int = 8) -> str:
-    """The files behind `Runs: N`, so a stranger among them is visible.
-
-    The count alone hid the failure this exists for. A probe capture left in
-    `.echolot/traces/` was picked up by the documented
-    `analyze .echolot/traces/*.perfetto-trace`, and `Runs: 4` after a
-    `collect` that recorded three read as ordinary. The medians were taken
-    across two sittings, one row came from the stray trace alone, and the
-    header said nothing a reader could act on. Named, it is obvious at a
-    glance which file does not belong.
-
-    A pid would have been the precise signal and is not available: every cold
-    start launches the process again, so the repeats of one healthy round
-    already carry three different pids.
-    """
-    names = [Path(t).name.removesuffix(".perfetto-trace") for t in traces]
-    shown = names if len(names) <= limit else names[:limit - 1]
-    line = ", ".join(f"`{n}`" for n in shown)
-    if len(shown) < len(names):
-        line += f" and {len(names) - len(shown)} more"
-    return "Traces: " + line
-
-
-# What each bucket is called on the page. Plain words rather than the state
-# letters: `D` means nothing to a reader who has not spent an afternoon in
-# thread_state, and the whole point of this line is that it is read at a
-# glance.
-BUDGET_LABELS = (
-    ("on_cpu", "on a CPU"),
-    ("waiting_for_cpu", "waiting for a CPU"),
-    ("in_kernel", "blocked in the kernel"),
-    ("sleeping", "sleeping"),
-    ("other", "other"),
-)
-
-
-def _budget_lines(budget: dict[str, Any] | None) -> list[str]:
-    """One line saying where the window went, above the findings that explain part of it.
-
-    "Detectors fired: 5 of 12" counts detectors. This counts the window, which
-    is the number a reader actually needs to decide whether a quiet report
-    means a clean run. It also makes a compound stall legible: 40% waiting for
-    a CPU next to 35% blocked in the kernel is one sentence here and two
-    unrelated table rows anywhere else.
-
-    Buckets under a percent are dropped from the line and kept in the JSON.
-    A tail of "0% this, 0% that" is how a summary stops being read.
-    """
-    if not budget:
-        return []
-    window = budget.get("window_ms") or 0
-    if not window:
-        return []
-
-    parts = []
-    for key, label in BUDGET_LABELS:
-        ms = budget.get(key) or 0
-        share = ms / window * 100
-        if share >= 1:
-            parts.append(f"{share:.0f}% {label}")
-    if not parts:
-        return []
-
-    out = ["Main thread: " + " · ".join(parts)]
-    out.extend(_in_rows_line(budget))
-    accounted = budget.get("accounted_pct")
-    # Anything much short of the whole window means the thread had no state
-    # for part of it; a state still open when the recording stopped is counted
-    # to the window's end. Silence would read as "the rest was nothing".
-    if accounted is not None and accounted < 95:
-        out.append(
-            f"> ⚠️ Only {accounted:.0f}% of the window is accounted for on the "
-            f"main thread. It did not exist for the rest of it — the process "
-            f"started inside the window, or the recording has a hole there — "
-            f"so the shares above are of what was seen, not of the scenario."
-        )
-    return out
-
-
-def _crowding_lines(c: dict[str, Any] | None) -> list[str]:
-    """The app's threads against the cores, under the budget, when they outnumbered them.
-
-    Nothing while there were never more threads ready than cores: then the
-    crowd explains no wait, and a line saying so would be read past.
-    """
-    if not c or not c.get("above_cores_ms"):
-        return []
-    return [f"App threads: up to {c['peak']} running or ready at once on "
-            f"{c['cores']} cores, more than {c['cores']} for "
-            f"{c['above_cores_ms']:.0f} ms of the window. A thread of the app "
-            f"waiting for a CPU then waits behind the app's own work, and "
-            f"`runnable_starvation` says who held the main thread's core."]
-
-
-def _in_rows_line(budget: dict[str, Any]) -> list[str]:
-    """How much of that window the findings below stand for, each moment once.
-
-    Under the budget, because it is the other half of the same account: the
-    line above says what the main thread was doing, this one how much of it
-    the rows below describe. It is also the number a reader used to work out
-    by adding up the milliseconds down the page, which counts a disk wait
-    inside a slice twice and can pass 100% without a single row being wrong.
-    The markers table is not in it: those are the project's own names,
-    measured whether or not anything is wrong with them.
-    """
-    pct = budget.get("in_rows_pct")
-    if pct is None:
-        return []
-    line = (f"Covered by the findings below: **{pct:.0f}%** of the main "
-            f"thread's window, each moment counted once")
-    uncounted = budget.get("in_rows_uncounted") or []
-    if uncounted:
-        # A detector without `@intervals`, or one whose second query failed
-        # (stderr says so). Either way the number is short by an unknown
-        # amount, and a reader has to know which rows it leaves out.
-        line += (" — not counting " + ", ".join(f"`{d}`" for d in uncounted)
-                 + ", whose rows could not be placed on the main thread's "
-                   "timeline")
-    return [line]
-
-
-
-# The thread states among the startup's reasons, in the budget's words. The
-# other reasons are the names the standard library gives them, kept as they
-# are: a reader can look them up there.
-STARTUP_STATES = {
-    "Running": "on a CPU",
-    "R": "waiting for a CPU",
-    "R+": "waiting for a CPU",
-    "D": "blocked in the kernel",
-    "DK": "blocked in the kernel",
-    "S": "sleeping",
-}
-
-
-def _startup_lines(startup: dict[str, Any] | None) -> list[str]:
-    """The app's startup by Perfetto's own account, under the window's.
-
-    The budget says where the window went by thread state. This says where
-    the startup went by reason — `bind_application`, `binder`, `io`, the
-    thread states — as the standard library divides it. It is the platform's
-    measure, from the launch to the first frame, and a second line says how it
-    sits against the window whenever the two do not coincide: a window from
-    `bindApplication` misses the process start, and one that stops before the
-    first frame misses the end of the startup.
-
-    Reasons under a percent are dropped from the line and kept in the JSON,
-    as in the budget.
-    """
-    if not startup or not startup.get("dur_ms"):
-        return []
-    dur = startup["dur_ms"]
-    shares: dict[str, float] = {}
-    for reason, ms in (startup.get("reasons") or {}).items():
-        label = STARTUP_STATES.get(reason, f"`{reason}`")
-        shares[label] = shares.get(label, 0.0) + ms / dur * 100
-    parts = [f"{share:.0f}% {label}" for label, share
-             in sorted(shares.items(), key=lambda kv: (-kv[1], kv[0])) if share >= 1]
-    kind = startup.get("type") or "of a kind Perfetto could not tell"
-    line = f"Startup: {kind}, **{dur:.0f} ms** from the launch to the first frame"
-    if startup.get("startups"):
-        line += (f" (the one of {startup['startups']} in the trace that shares "
-                 f"the most with the window)")
-    if parts:
-        line += ": " + " · ".join(parts)
-    return [line, *_startup_against_window(startup)]
-
-
-def _startup_against_window(startup: dict[str, Any]) -> list[str]:
-    """Where the startup began and ended against the scenario's window, when not with it."""
-    began = startup.get("from_window_start_ms") or 0.0
-    ended = startup.get("from_window_end_ms") or 0.0
-    if not startup.get("in_window_ms"):
-        return [
-            "> ⚠️ The startup does not overlap the scenario's window: its "
-            "shares are of the launch, and the findings below are of the "
-            "window."
-        ]
-    if abs(began) < 1 and abs(ended) < 1:
-        return []
-    start = ("began with the window" if abs(began) < 1 else
-             f"began {abs(began):.0f} ms {'before' if began < 0 else 'after'} the window opened")
-    end = ("ended with it" if abs(ended) < 1 else
-           f"ended {abs(ended):.0f} ms {'before' if ended < 0 else 'after'} it closed")
-    return [f"That is the platform's measure rather than the window: the startup "
-            f"{start}, and {end}."]
-
-def _environment_lines(env: dict[str, Any], unbuilt: bool = False) -> list[str]:
-    """One line for the machine the numbers below were measured on.
-
-    Placed above the findings rather than under them: it is the condition
-    every duration in the report is stated under, and a reader who learns
-    after the table that the device was throttled has already drawn the
-    conclusion.
-
-    Kept to one line while there is nothing wrong, because on a settled device
-    there is nothing to act on and a paragraph of context would push the
-    findings down the page for no reason. Throttling gets its own warning,
-    since it means the numbers below understate the app.
-    """
-    if not env:
-        return []
-    out: list[str] = []
-    cpu, thermal = env.get("cpu"), env.get("thermal")
-
-    bits: list[str] = []
-    if cpu and cpu.get("mean_mhz"):
-        bit = f"clock **{cpu['mean_mhz']:.0f} MHz**"
-        low, high = cpu.get("mean_mhz_min"), cpu.get("mean_mhz_max")
-        if low is not None and high is not None and high > low:
-            bit += f" (from {low:.0f} to {high:.0f} across repeats)"
-        # Below the whole, the mean is an average over the part we could see,
-        # and saying so is cheaper than having it believed of all of it.
-        covered, total = cpu.get("measured_ms"), cpu.get("on_cpu_ms")
-        if covered and total and covered < total * 0.99:
-            bit += f", measured over {covered / total * 100:.0f}% of on-CPU time"
-        # The same for repeats: a clock read in one of five is that one's.
-        short = short_runs(cpu.get("runs"))
-        if short:
-            bit += f", read in {short[0]} of {short[1]} repeats"
-        bits.append(bit)
-    if thermal and thermal.get("max_celsius") is not None:
-        bit = f"peak {thermal['max_celsius']:.0f} °C"
-        short = short_runs(thermal.get("runs"))
-        if short:
-            bit += f" in {short[0]} of {short[1]} repeats"
-        bits.append(bit)
-    memory = env.get("memory")
-    if memory and memory.get("available_mb_min") is not None:
-        bits.append(f"{memory['available_mb_min']:.0f} MB free at the low point")
-    if bits:
-        out.append("Device: " + ", ".join(bits))
-    out.extend(_compile_lines(env.get("compile")))
-
-    if thermal and thermal.get("throttled"):
-        where = thermal.get("throttle_device")
-        runs = thermal.get("throttled_runs")
-        out.append(
-            "> ⚠️ The kernel throttled the device during this window"
-            + (f" (`{where}`)" if where else "")
-            + (f", in {runs} repeats" if runs else "")
-            + ". Capacity was taken away while these numbers were measured, "
-              "so they are the app on a slowed machine. Let it cool and "
-              "record again before comparing anything to them."
-        )
-
-    # Absence is a third answer and has to look like one. Without this the
-    # header simply says nothing about the device, which reads as a device
-    # with nothing to say. Worded by what is absent: a trace that has its
-    # clock and lacks only a temperature still lets `compare` judge the
-    # machine, and saying otherwise sent a reader to re-record for nothing.
-    missing = env.get("missing") or []
-    if set(missing) >= {"cpu", "thermal", "memory"}:
-        out.append(
-            f"Device state not recorded: {', '.join(missing)} — this trace "
-            f"carries no platform-state sources, so `compare` cannot tell a "
-            f"slower machine from a slower app."
-        )
-    elif missing:
-        line = f"Device state not recorded: {', '.join(missing)}"
-        if "cpu" in missing:
-            line += (" — without the clock, `compare` cannot tell a slower "
-                     "machine from a slower app")
-        elif "thermal" in missing:
-            line += " — whether the kernel throttled the device is not known"
-        out.append(line + ".")
-    short = short_runs((cpu or {}).get("runs")) or short_runs((thermal or {}).get("runs"))
-    if short:
-        out.append(
-            f"> ⚠️ The device state comes from {short[0]} of {short[1]} "
-            f"repeats; the others carry none. What it says about the machine "
-            f"is about those repeats alone, and `compare` says so too."
-        )
-    out.extend(_sampling_lines(env.get("sampling")))
-    out.extend(_names_lines((env.get("sampling") or {}).get("names"), unbuilt))
-    out.extend(_compose_names_lines(env.get("compose_names")))
-    return out
-
-
-# The filters under which ART compiled none of the app's code ahead of time:
-# the interpreter and the JIT carry the launch. `run-from-apk` is a build with
-# no compiled code to open at all, as a debuggable build nobody compiled is.
-UNCOMPILED_FILTERS = frozenset({
-    "assume-verified", "extract", "verify", "quicken",
-    "run-from-apk", "run-from-apk-fallback", "run-from-vdex-fallback",
-})
-
-
-def _compile_lines(c: dict[str, Any] | None) -> list[str]:
-    """How the app was compiled, under the clock: the other half of the machine it ran on.
-
-    One line while the app ran compiled. A warning when it ran compiled from
-    nothing, since that is not how a user who installed it gets it, and one
-    when the repeats disagree, since the set is then two measurements.
-    """
-    if not c:
-        return []
-    out: list[str] = []
-    filters = (c.get("filter") or "").split(" and ") if c.get("filter") else []
-    if filters:
-        bit = f"Compiled: **{c['filter']}**"
-        if c.get("reason"):
-            bit += f" ({c['reason']})"
-        short = short_runs(c.get("runs"))
-        if short:
-            bit += f", read in {short[0]} of {short[1]} repeats"
-    else:
-        bit = "Compiled: not in this trace, the process was already running when it began"
-    bits = [bit]
-    jit = c.get("jit") or {}
-    if jit.get("methods"):
-        bits.append(f"JIT {jit['methods']} methods, {jit.get('ms') or 0:.0f} ms")
-    verified = c.get("verified") or {}
-    if verified.get("classes"):
-        part = (f"{verified['classes']} classes verified at run time, "
-                f"{verified.get('ms') or 0:.0f} ms")
-        if verified.get("main_ms"):
-            part += f", {verified['main_ms']:.0f} ms of it on the main thread"
-        bits.append(part)
-    out.append(" · ".join(bits))
-    if len(filters) > 1 or " and " in (c.get("reason") or ""):
-        out.append(
-            f"> ⚠️ The repeats ran on different compile states ({c['filter']}"
-            + (f"; {c['reason']}" if c.get("reason") else "")
-            + "). Each is a different speed for the same code, so the medians "
-              "below mix two measurements. Record the set again on one build, "
-              "installed one way.")
-    bare = [f for f in filters if f in UNCOMPILED_FILTERS]
-    if bare:
-        some = len(bare) < len(filters)
-        out.append(
-            f"> ⚠️ The app ran with `filter={'`, `filter='.join(bare)}`"
-            + (" in some repeats" if some else "")
-            + ": none of its code was compiled ahead of time"
-            + (" in those" if some else "")
-            + ", so the interpreter and the JIT carried it. An install from "
-              "Google Play usually comes compiled from a profile, so these "
-              "numbers are slower than what most users see. Record again on a "
-              "build compiled from its baseline profile; `adb shell dumpsys "
-              "package dexopt` says how the installed one is compiled.")
-    return out
-
-
-def _compose_names_lines(c: dict[str, Any] | None) -> list[str]:
-    """Whether composables were named, and what that costs a comparison.
-
-    Nothing for a trace that neither asked for names nor had any: that is
-    every trace of an app without `runtime-tracing`.
-    """
-    if not c:
-        return []
-    if not c.get("calls"):
-        return [
-            "> ⚠️ The recording asked for composable names and none arrived: the "
-            "app does not carry `androidx.compose.runtime:runtime-tracing`, or its "
-            "Perfetto SDK was not switched on, which `runner.compose_names` does for "
-            "a cold start."
-        ]
-    ran, _, total = (c.get("runs") or "").partition("/")
-    part = f", in {ran} of {total} repeats" if total and ran != total else ""
-    return [
-        f"Composable names: {c['calls']} calls{part}. They come with the app's "
-        f"Perfetto SDK loaded at its start, which costs the start time, so compare "
-        f"these numbers only with another round recorded with them."
-    ]
-
-
-# The share of the app's sampled methods that has to read as minified before
-# the header warns. Some code arrives minified from elsewhere — SDKs ship that
-# way — and no mapping of this build names it: on a phone, a build that kept
-# its names had 38 of its 3,309 sampled methods so, a little over 1%. A build
-# R8 minified reads that way in most of its own code and of the libraries it
-# ships, and so does one given another build's mapping.
-MINIFIED_SHARE = 0.10
-
-
-def _names_lines(names: dict[str, Any] | None, unbuilt: bool = False) -> list[str]:
-    """Whether the app's sampled methods came back by name.
-
-    Nothing for a build that kept its names and was given no mapping. A
-    warning for a minified build without one: the frames of the app read as
-    `a.b.c`, and `project.mapping` is the fix — unless the config names one
-    the build has not written yet (`unbuilt`), which its own line says (see
-    `_mapping_lines`). With a mapping, one line saying
-    how many methods it named back — or a warning when many still read as
-    minified, which is what a mapping from another build leaves: it renames
-    the frames it happens to match, wrongly, and misses the rest, and the rows
-    then mix real names with minified ones as if they were one list.
-    """
-    if not names:
-        return []
-    total, left = names.get("methods") or 0, names.get("minified") or 0
-    many = bool(total) and left / total >= MINIFIED_SHARE
-    if "renamed" not in names:
-        if not many:
-            return []
-        fix = ("" if unbuilt else
-               " Set `project.mapping` to the build's `mapping.txt` and the "
-               "frames come back by name.")
-        return [
-            f"> ⚠️ {left} of the app's {total} sampled methods read as minified, "
-            f"`a.b.c`: a reader cannot find them, and neither can `code`.{fix}"
-        ]
-    if many:
-        return [
-            f"> ⚠️ {left} of the app's {total} sampled methods still read as "
-            f"minified after `project.mapping` renamed {names['renamed']}. A "
-            f"mapping from another build renames the frames it happens to "
-            f"match, wrongly, and misses the rest: check that it is this "
-            f"build's."
-        ]
-    if total and names["renamed"] / total < MINIFIED_SHARE:
-        return [
-            f"> ⚠️ `project.mapping` named back {names['renamed']} of the app's "
-            f"{total} sampled methods, and they did not read as minified: the "
-            f"build recorded keeps its names, or the mapping is another "
-            f"build's. Check that its variant is the one that ran; a build "
-            f"that is not minified needs no mapping."
-        ]
-    line = (f"`project.mapping` named {names['renamed']} of the app's {total} "
-            f"sampled methods back")
-    if not left:
-        return [f"{line}, and none reads as minified."]
-    return [f"{line}. {left} still read as minified, too few to be this build's "
-            f"own: code that arrived minified, as some SDKs ship, which no "
-            f"mapping of this build names."]
-
-
-def _unbuilt(report: dict[str, Any]) -> bool:
-    """Whether the config named a mapping that was not there for this report."""
-    named = (report.get("config") or {}).get("mapping")
-    return bool(named) and not named.get("found")
-
-
-def _mapping_lines(report: dict[str, Any]) -> list[str]:
-    """A mapping the config names and the build had not written yet.
-
-    `scan` names a minified build's mapping before anything is built, and
-    AGP writes the file with the variant. Until it is there the report is
-    made without it, and says so here rather than stopping.
-    """
-    if not _unbuilt(report):
-        return []
-    path = report["config"]["mapping"]["path"]
-    return [
-        f"> ⚠️ `project.mapping` names `{path}`, and no file was there: AGP "
-        f"writes it when the variant is built. Until it is, the frames R8 "
-        f"renamed keep its names, in the samples and in the lock slices; build "
-        f"the variant and analyze again."
-    ]
-
-
-def _unbuilt_markers_lines(report: dict[str, Any]) -> list[str]:
-    """Temporary markers in the code that no trace holds (#390).
-
-    In launch and command modes the app on the phone was built before them,
-    and only a build and an install put them in the next round; the line
-    names the gradle task where `analyze` could read it. In gradle mode
-    `collect` builds the app, so the traces are older than the markers.
-    Either way, markers that a fresh round still lacks wrap code the
-    scenario does not run.
-    """
-    u = (report.get("markers") or {}).get("unbuilt") or {}
-    names = u.get("names") or []
-    if not names:
-        return []
-    if len(names) == 1:
-        head = f"The temporary marker `{names[0]}` is in the code and not in these traces"
-        it, they, are, wrap = "it", "it", "is", "wraps"
-    else:
-        head = f"{len(names)} temporary markers are in the code and none is in these traces"
-        it, they, are, wrap = "them", "they", "are", "wrap"
-    still = (f"If {they} {are} still missing after that, the scenario does not run "
-             f"the code {they} {wrap}.")
-    if u.get("mode") == "gradle":
-        return [f"> ⚠️ {head}: the traces were recorded before {they} went in. In "
-                f"gradle mode `echolot collect` builds the app with {it}, so record "
-                f"again. {still}"]
-    tasks = u.get("install") or []
-    how = f" with {install_command(tasks)}" if tasks else ""
-    return [f"> ⚠️ {head}: the app on the phone was built before {it}. Build and "
-            f"install the app{how}, then record again. {still}"]
-
-
-def _removed_markers_lines(report: dict[str, Any], shown: int = 5) -> list[str]:
-    """Prefixed names the traces hold and no string in the code makes any more (#393).
-
-    `mark --remove` took them out, or a hand did, after the app that
-    recorded these traces was built: it has none of the changes made to the
-    code since, a fix among them, and a round compared as if it had one
-    says the fix did nothing. In gradle mode `collect` builds the app from
-    the code, so it is the traces that are older.
-    """
-    r = (report.get("markers") or {}).get("removed") or {}
-    names = r.get("names") or []
-    if not names:
-        return []
-    listed = ", ".join(f"`{n}`" for n in names[:shown])
-    if len(names) > shown:
-        listed += f" and {len(names) - shown} more"
-    if len(names) == 1:
-        head = f"The temporary marker {listed} is in these traces and nowhere in the code"
-        they = "it was"
-    else:
-        head = (f"{len(names)} temporary markers are in these traces and nowhere in the "
-                f"code ({listed})")
-        they = "they were"
-    if r.get("mode") == "gradle":
-        return [f"> ⚠️ {head}: the traces were recorded before {they} taken out. In "
-                f"gradle mode `echolot collect` builds the app from the code as it is "
-                f"now, so record again."]
-    tasks = r.get("install") or []
-    how = f" with {install_command(tasks)}" if tasks else ""
-    return [f"> ⚠️ {head}: the app on the phone was built before {they} taken out, "
-            f"and has none of the changes made to the code since. Build and install "
-            f"the app{how}, then record again."]
-
-
-def _code_markers_lines(report: dict[str, Any]) -> list[str]:
-    """Temporary markers the traces and the code disagree on: a build older than the code."""
-    return [*_unbuilt_markers_lines(report), *_removed_markers_lines(report)]
-
-
-def install_command(tasks: list[str]) -> str:
-    """`./gradlew :app:installBenchmark`, and every other task installing as the same package.
-
-    `mark --apply` and the report say it the same way.
-    """
-    line = f"`./gradlew {tasks[0]}`"
-    if len(tasks) > 1:
-        line += f" (or {', '.join(f'`{t}`' for t in tasks[1:])}, whichever is on the phone)"
-    return line
-
-
-def _retrace_lines(retrace: dict[str, Any] | None) -> list[str]:
-    """What `project.mapping` made of the frames R8 wrote into lock slices.
-
-    The rows' `code` names the real methods, and their evidence still says
-    `a.a.run()(SourceFile:6)`; one line says why the two differ. A frame
-    the mapping has no place for — its line in no range of its method, or a
-    method its class lacks — is what a mapping from another build leaves,
-    and the right one leaves none. From a tenth of the frames up, the line is
-    a warning, as it is for the sampled methods (`MINIFIED_SHARE`).
-    """
-    if retrace and retrace.get("map_id"):
-        from .mapping import short_id
-        ids = retrace["map_id"]
-        return [
-            f"> ⚠️ The lock slices name their files after mapping "
-            f"`{short_id(ids['frames'])}`, and `project.mapping` is "
-            f"`{short_id(ids['mapping'])}`: another build's. Its names would be "
-            f"wrong, so the frames stay as recorded; point `project.mapping` at "
-            f"the mapping of the build that ran."
-        ]
-    if not retrace or not retrace.get("frames"):
-        return []
-    total, outside = retrace["frames"], retrace.get("outside") or 0
-    if outside / total >= MINIFIED_SHARE:
-        return [
-            f"> ⚠️ {outside} of the {total} frames R8 wrote into the lock slices "
-            f"have no place in `project.mapping`: no range of their method holds "
-            f"their line. A mapping from another build names the frames it "
-            f"happens to match, wrongly, and has no place for the rest: check "
-            f"that it is this build's."
-        ]
-    line = (f"`project.mapping` named back the {total} frames R8 wrote into the "
-            f"lock slices; the evidence keeps them as recorded.")
-    if outside:
-        line += f" {outside} had no place in it and keep R8's method name."
-    return [line]
-
-
-def _sampling_lines(s: dict[str, Any] | None) -> list[str]:
-    """What sampled the app while it was measured, and what came of it.
-
-    Nothing when nothing did: that is how every trace was recorded before
-    `runner.sampling`, and the report said nothing about it then either.
-
-    Otherwise one line, and a warning in place of it for the three ways it
-    comes back empty: no stacks, no samples of this process, no sampler. Each
-    points somewhere else — the app's manifest, how the recording was
-    filtered, the device. No stacks has a second cause that looks the same
-    from here: a profileable app whose start the sampler lost, which on a
-    device happened in one cold start of six. Only another round tells them
-    apart, so the warning names both.
-    """
-    if not s:
-        return []
-    rate = f" at {s['hz']} Hz" if s.get("hz") else ""
-    if not s.get("started"):
-        return [
-            f"> ⚠️ The recording asked for callstack samples{rate} and none "
-            f"arrived: the device's sampler, `traced_perf`, did not run. The "
-            f"app was not slowed by it, and there are no stacks to read."
-        ]
-    runs = s.get("runs") or ""
-    ran, _, total = runs.partition("/")
-    part = f" in {ran} of {total} repeats" if total and ran != total else ""
-    cost = ("The sampler takes time from the app, so compare these numbers "
-            "only with another round sampled at the same rate.")
-    if part:
-        cost = ("The repeats were not recorded alike, and the sampler takes "
-                "time from the app, so its cost is part of the spread below.")
-    samples, stacked = s.get("samples") or 0, s.get("with_stack") or 0
-    head = f"Sampled callstacks{rate}{part}"
-    if not samples:
-        return [
-            f"> ⚠️ {head}, and none of the samples in the window is this "
-            f"process's. A sampler filtered by process name misses a process "
-            f"it first meets under zygote's name, which is how a cold start "
-            f"begins; `runner.sampling` records without that filter. {cost}"
-        ]
-    # A single trace has no `runs_with_stack`: it is one repeat, with a stack
-    # or without.
-    got, _, tried = (s.get("runs_with_stack") or f"{int(bool(stacked))}/1").partition("/")
-    if got == "0":
-        return [
-            f"> ⚠️ {head}: {samples} samples of this process in the window, "
-            f"none with a stack. Either the app is not profileable or "
-            f"debuggable, which a `user` build of Android needs before the "
-            f"sampler unwinds it — `<profileable android:shell=\"true\" />` "
-            f"in the manifest — or the sampler lost the process as it "
-            f"started, which a cold start does now and then. If another round "
-            f"comes back with stacks, it was the second. {cost}"
-        ]
-    if got != tried:
-        return [
-            f"{head}: {samples} samples of this process in the window. They "
-            f"came with a stack in {got} of {tried} repeats and with none in "
-            f"the rest: the sampler lost the process as it started, which a "
-            f"cold start does now and then, and those repeats have no stacks "
-            f"to read. {cost}"
-        ]
-    # Rounded, a share can read 100% with samples missing their stack, or 0%
-    # with some carrying one. Neither end is said unless it is exact.
-    share = ("all" if stacked == samples
-             else f"{min(max(round(stacked / samples * 100), 1), 99)}%")
-    return [
-        f"{head}: {samples} samples of this process in the window, {share} "
-        f"with a stack. {cost}"
-    ]
-
-
-def to_markdown(report: dict[str, Any]) -> str:
-    w = report["window"]
-    out: list[str] = []
-    out.append("# Marker Report")
-    out.append("")
-    traces = report.get("traces")
-    if traces:
-        out.append(f"Runs: **{len(traces)}**, numbers are medians across them")
-        out.append(_traces_line(traces))
-    else:
-        out.append(f"Trace: `{report['trace']}`")
-    if report.get("scenario"):
-        out.append(f"Scenario: `{report['scenario']}`")
-    if w.get("process"):
-        out.append(f"Process: `{w['process']}` (pid {w.get('pid')})")
-    alts = w.get("process_alternatives")
-    if alts:
-        names = ", ".join(f"`{a['name']}`" for a in alts)
-        total = w.get("process_alternatives_total") or len(alts)
-        if total > len(alts):
-            names += f" … and {total - len(alts)} more"
-        out.append(
-            f"> ⚠️ The mask matched more than one process. The largest by slice "
-            f"count was taken; skipped: {names}. If this is the wrong one, "
-            f"narrow `project.process`."
-        )
-    if w.get("duration_ms") is not None:
-        line = f"Scenario window: **{w['duration_ms']} ms**"
-        low, high = w.get("duration_ms_min"), w.get("duration_ms_max")
-        if low is not None:
-            line += f" (from {low} to {high})"
-        out.append(line)
-        # Repeats of one scenario cannot differ several-fold. If they do, they
-        # are not repeats, and a median across them means nothing.
-        if low and high and high > 2 * low:
-            out.append(
-                f"> ⚠️ Repeat windows diverged {high / low:.1f}x. These are not "
-                f"repeats of one scenario: either the anchors did not match or "
-                f"the runs did different things. A median over such numbers is "
-                f"meaningless."
-            )
-
-    out.extend(_budget_lines(w.get("main_thread")))
-    out.extend(_crowding_lines(w.get("crowding")))
-    out.extend(_startup_lines(w.get("startup")))
-
-    # An anchor that never matched silently collapses the window onto the whole
-    # trace. That has to be shouted, not hidden: otherwise the report looks
-    # plausible and leads somewhere else entirely.
-    for key, label in (("start_anchor", "Start"), ("end_anchor", "End")):
-        anchor = w.get(key)
-        missed = short_runs(anchor.get("missed")) if anchor else None
-        if anchor and anchor.get("matches") == 0 and anchor.get("before_start"):
-            out.append(
-                f"> ⚠️ {label} anchor `{anchor['glob']}` occurs only before the "
-                f"start anchor ({anchor['before_start']} time(s)), so nothing "
-                f"closed the window and it ran to the end of the trace. Are the "
-                f"two anchors swapped? The numbers below are not about your "
-                f"scenario."
-            )
-        elif missed:
-            out.append(
-                f"> ⚠️ {label} anchor `{anchor['glob']}` was not found in "
-                f"{missed[0]} of {missed[1]} repeats — in those the window "
-                f"expanded to the whole trace, and their rows are in the "
-                f"medians below. Check against `probe`."
-            )
-        elif anchor and anchor.get("matches") == 0:
-            out.append(
-                f"> ⚠️ {label} anchor `{anchor['glob']}` was not found in the "
-                f"trace — the window expanded to the whole trace. Check against "
-                f"`probe`; the numbers below are not about your scenario."
-            )
-        elif anchor and anchor.get("unfinished"):
-            out.append(
-                f"> ⚠️ {label} anchor `{anchor['glob']}` never closed: the "
-                f"scenario had not reached its end when the recording stopped, "
-                f"so the window runs to the end of the trace."
-            )
-    processes = w.get("processes")
-    if processes:
-        out.append(
-            f"> ⚠️ The repeats measured different processes: "
-            f"{', '.join(f'`{p}`' for p in processes)}. The process mask "
-            f"matched more than one, and the medians below mix them. Narrow "
-            f"`project.process` to the one you mean."
-        )
-
-    # A partial account looks exactly like a complete one, which is the only
-    # reason this is worth a line. Slices keep their real length across the
-    # boundary; thread states are clipped, so the beginning of a stall that
-    # started before the anchor is simply not in the report.
-    inside = w.get("opened_inside")
-    if inside and inside.get("material"):
-        out.append(
-            f"> ⚠️ The window opened with the main thread already blocked: "
-            f"state `{inside['state']}` for {inside['total_ms']} ms, of which "
-            f"{inside['before_ms']} ms happened before the anchor matched. "
-            f"Whatever put it there is outside this window, so the waiting "
-            f"below is the tail of it rather than the whole. Move "
-            f"`scenario.start` earlier to see the cause."
-        )
-
-    out.extend(_environment_lines(report.get("environment") or {}, _unbuilt(report)))
-    out.extend(_mapping_lines(report))
-    out.extend(_retrace_lines(report.get("retrace")))
-    out.extend(_code_markers_lines(report))
-
-    s = report["summary"]
-    out.append(
-        f"Detectors fired: **{s['detectors_fired']} of {s['detectors_run']}**"
-    )
-    # "3 of 6" reads as though six were all there is, so a detector that did
-    # not run is named. It used to be named as an oversight — the config's
-    # `detectors:` section was an allowlist, and every detector it happened
-    # not to mention was off. This warning was written for that, and on a real
-    # project it printed at the top of three reports in a row while four of ten
-    # detectors sat out; being told is not the same as having chosen. Now the
-    # only way to be here is to have written `false`, so it says so.
-    absent = s.get("absent_ids") or []
-    if absent:
-        out.append(
-            f"> ⚠️ {len(absent)} detector(s) are turned off in this config and "
-            f"did not run: {', '.join(f'`{a}`' for a in absent)}. Remove the "
-            f"`false` to bring one back, or run `--defaults` to ignore the "
-            f"config's thresholds entirely."
-        )
-    line = _config_line(report)
-    if line:
-        out.append(line)
-    out.append("")
-
-    out.extend(_markers_lines(report.get("markers") or {}))
-
-    # A detector that failed did not look, and that is no answer: it is not
-    # silence, and the ground it covers was not checked. Listed apart, above
-    # the findings, with its error. It used to land under Silent beside the
-    # detectors that looked and found nothing, and a report where every one
-    # had failed called the run clean.
-    failed = [d for d in report["detectors"] if d.get("error") and not d["rows"]]
-    for d in failed:
-        out.append(f"> ⚠️ Failed: `{d['id']}` — {d['error']}")
-    if failed:
-        out.append("")
-
-    # Nothing fired still ends the way every report does, with the Silent
-    # line and the toolchain footer. It used to return here, before both —
-    # and the footer is where a trace_processor other than the pinned one is
-    # named, so a clean report from a binary that bypassed the pin did not
-    # say so.
-    if s["detectors_fired"] == 0 and not failed:
-        out.append("_No detector fired._")
-        out.append("")
-        out.append(
-            "Either the run is clean or the config is wrong — check that the "
-            "process name and the scenario anchors match the trace "
-            "(`echolot probe`)."
-        )
-        out.append("")
-
-    for d in report["detectors"]:
-        if not d["rows"]:
-            continue
-        out.append(f"## {d['title']}")
-        if d.get("why"):
-            out.append(f"_{d['why']}_")
-        out.append("")
-        out.append(_table(d["rows"]))
-        out.append("")
-        # Failed in some repeats and ran in the rest: the rows are from the
-        # rest, and `runs` counts those.
-        part = short_runs(d.get("failed_runs"))
-        if part:
-            out.append(f"> ⚠️ Failed in {part[0]} of {part[1]} repeats: "
-                       f"{d.get('error')}. The rows are from the others.")
-            out.append("")
-        out.append(f"<sub>detector `{d['id']}`, params: {d['params']}"
-                   f"{_source_note(d)}</sub>")
-        out.append("")
-
-    quiet = [d["id"] for d in report["detectors"]
-             if not d["rows"] and not d.get("error")]
-    if quiet:
-        out.append(f"**Silent:** {', '.join(quiet)}")
-
-    tc = report.get("toolchain") or {}
-    # Any source but the pin is somebody's own binary, and the footer says
-    # whose. Only `--tp-binary` used to be marked, so a binary named by
-    # `toolchain.tp_binary` in a gitignored local.yml left the report looking
-    # pinned. Said even when its version could not be read: which binary ran
-    # matters more than what it calls itself.
-    custom = tc.get("source") not in (None, "pinned")
-    if tc.get("trace_processor") or custom:
-        note = f"trace_processor {tc.get('trace_processor') or 'unknown'}"
-        if custom:
-            note += f" (custom binary from {tc['source']}, pin bypassed)"
-        out.append("")
-        out.append(f"<sub>{note}</sub>")
-    return "\n".join(out)
-
-
-# --- views: what `echolot report` prints ---------------------------------------
-#
-# report.json is the agent's, and on a real hunt the agent cut it up sixteen
-# times with jq and python one-liners: the keys, the window, which detectors
-# fired with which thresholds, the top rows of one detector with the
-# evidence shortened. Each of those is a view the report can offer directly,
-# and each one-liner was a window's worth of json read to get at a line.
-
-# What the evidence column means where it is not obvious. `main_thread_block`
-# groups by thread as well as by name, and the thread is always the main
-# one — so the column shows its comm, which the kernel cuts to fifteen
-# characters: `m.example.myapp` for `com.example.myapp`, while
-# `com.example.app` is fifteen exactly and arrives whole. Kept rather than
-# renamed because it is part of the row's identity, and a rename would make
-# every earlier report's rows vanish in `compare`.
-EVIDENCE_LEGEND = {
-    "main_thread_block": "the thread's comm — always the main thread here; "
-                         "the kernel cuts the name to 15 characters",
-    "uninstrumented_cpu": "the share of the thread's CPU time outside every "
-                          "top-level slice; when the recording sampled "
-                          "callstacks, how many stacks fell there, what ran on "
-                          "them — the first named Kotlin or Java method from "
-                          "the top — and after `ours:` the nearest frame of the "
-                          "project's own code: `none` where a whole stack had "
-                          "nothing of it, `cut` where the stack ended in the "
-                          "framework before its thread's start",
-}
-
-
-def clip(text: Any, width: int) -> str:
-    text = "" if text is None else str(text)
-    return text if len(text) <= width else text[:width - 1] + "…"
-
-
-def _header_lines(report: dict[str, Any]) -> list[str]:
-    w = report.get("window") or {}
-    out = []
-    traces = report.get("traces")
-    what = f"{len(traces)} runs, medians" if traces else f"`{report.get('trace')}`"
-    line = f"**{what}**"
-    if report.get("scenario"):
-        line += f" · scenario `{report['scenario']}`"
-    line += f" · process `{w.get('process')}`"
-    if w.get("duration_ms") is not None:
-        line += f" · window **{w['duration_ms']} ms**"
-        if w.get("duration_ms_min") is not None:
-            line += f" ({w['duration_ms_min']}–{w['duration_ms_max']})"
-    if report.get("generated_at"):
-        line += f" · {report['generated_at']}"
-    out.append(line)
-    anchors = []
-    for key, label in (("start_anchor", "start"), ("end_anchor", "end")):
-        a = w.get(key)
-        if a:
-            hit = a.get("matches")
-            anchors.append(f"{label} `{a.get('glob')}` "
-                           + ("⚠️ 0 matches" if hit == 0 else f"{hit} match(es)")
-                           + (", ⚠️ never closed" if a.get("unfinished") else ""))
-    if anchors:
-        out.append("Anchors: " + " · ".join(anchors))
-    alts = w.get("process_alternatives")
-    if alts:
-        out.append(f"⚠️ {w.get('process_alternatives_total') or len(alts)} other "
-                   f"process(es) matched the mask; the largest was taken")
-    out.extend(_budget_lines(w.get("main_thread")))
-    out.extend(_crowding_lines(w.get("crowding")))
-    out.extend(_startup_lines(w.get("startup")))
-    out.extend(_environment_lines(report.get("environment") or {}, _unbuilt(report)))
-    out.extend(_mapping_lines(report))
-    out.extend(_retrace_lines(report.get("retrace")))
-    out.extend(_code_markers_lines(report))
-    return out
-
-
-def overview(report: dict[str, Any]) -> str:
-    """One screen: the window, and every detector with what it found."""
-    out = ["# Report", ""]
-    out.extend(_header_lines(report))
-    m = report.get("markers") or {}
-    rows, absent = m.get("rows") or [], m.get("absent") or []
-    if rows or absent:
-        out.append(f"Markers: {len(rows)} measured"
-                   + (f", {len(absent)} listed in `domains` and not in the window" if absent else "")
-                   + " — `echolot report --markers`")
-    out.append("")
-    table_rows = []
-    for d in report.get("detectors") or []:
-        found = d.get("rows") or []
-        top = found[0] if found else None
-        table_rows.append({
-            "detector": d["id"],
-            "rows": len(found) if found else "—",
-            "thresholds": d.get("params_source") or "default",
-            "top row": clip(top.get("location"), 48) if top else ("failed" if d.get("error") else "silent"),
-            "metric": (f"{metric_of(top).replace('_ms', '')} {top.get(metric_of(top))} ms"
-                       if top and top.get(metric_of(top)) is not None else ""),
-        })
-    out.append(table.render(table_rows))
-    absent_ids = (report.get("summary") or {}).get("absent_ids") or []
-    if absent_ids:
-        out.append("")
-        out.append("Turned off in this config: " + ", ".join(f"`{a}`" for a in absent_ids))
-    out.append("")
-    out.append("One detector's rows: `echolot report --detector <id> --top 5`; "
-               "the window and the device: `--window`; the markers: `--markers`; "
-               "any of them as json: `--json`.")
-    return "\n".join(out)
-
-
-def detector_view(report: dict[str, Any], det_id: str, top: int = 5,
-                  wide: bool = False) -> str:
-    """One detector's rows, the longest first, with the evidence kept short."""
-    d = next((x for x in report.get("detectors") or [] if x["id"] == det_id), None)
-    if d is None:
-        known = ", ".join(x["id"] for x in report.get("detectors") or [])
-        return f"no detector `{det_id}` in this report — it has: {known}"
-    out = [f"## {d.get('title') or det_id} (`{det_id}`)"]
-    if d.get("why"):
-        out.append(f"_{d['why']}_")
-    out.append(f"params: {d.get('params')}{_source_note(d)}")
-    if d.get("error"):
-        out.append(f"⚠️ the detector failed: {d['error']}")
-    out.append("")
-    rows = d.get("rows") or []
-    if not rows:
-        out.append("_silent — no row cleared the thresholds_")
-        return "\n".join(out)
-    shown = []
-    for r in rows[:top]:
-        r = dict(r)
-        if not wide:
-            r["location"] = clip(r.get("location"), 60)
-            # Evidence that ends in what the samples named is kept whole: that
-            # end is what a reader of the row came for, and it is short by
-            # construction — two names a list, each cut to stacks.LONGEST.
-            if r.get("detail") is not None and not r.get("stacks"):
-                r["detail"] = clip(r["detail"], 100)
-        shown.append(r)
-    out.append(_table(shown))
-    if len(rows) > top:
-        out.append("")
-        out.append(f"_Showing {top} of {len(rows)}; `--top {len(rows)}` for all._")
-    legend = EVIDENCE_LEGEND.get(det_id)
-    if legend:
-        out.append("")
-        out.append(f"Evidence: {legend}.")
-    if any(r.get("places") for r in rows[:top]):
-        out.append("")
-        out.append("`--json` carries `places`: file and line for every symbol the rows name.")
-    if any(r.get("stacks") for r in rows[:top]):
-        out.append("")
-        out.append("`--json` carries `stacks`: the ten methods that ran most often, and "
-                   "the ten nearest frames of the project's own, with their shares.")
-    return "\n".join(out)
-
-
-def markers_view(report: dict[str, Any], top: int = 15) -> str:
-    m = report.get("markers") or {}
-    rows = m.get("rows") or []
-    # Where a hunt looked for its markers and found none (#390), or found
-    # ones the code no longer has (#393): the why goes above the table, or
-    # above the line that says there is none.
-    out = _code_markers_lines(report)
-    if out:
-        out.append("")
-    if not rows and not m.get("absent"):
-        return "\n".join([*out, "_no markers: nothing carries the prefix and `domains` "
-                                "lists nothing_"])
-    out += _markers_lines({**m, "rows": rows[:top]})
-    if len(rows) > top:
-        out.append(f"_Showing {top} of {len(rows)}; `--top {len(rows)}` for all._")
-    return "\n".join(out)
-
-
-def window_view(report: dict[str, Any]) -> str:
-    out = ["## Window", ""]
-    out.extend(_header_lines(report))
-    w = report.get("window") or {}
-    inside = w.get("opened_inside")
-    if inside and inside.get("material"):
-        out.append(f"⚠️ opened with the main thread already blocked: `{inside['state']}` "
-                   f"for {inside['total_ms']} ms, {inside['before_ms']} ms of it before the anchor")
-    return "\n".join(out)
 
 
 def select(report: dict[str, Any], detectors: list[str], top: int | None,
@@ -1692,7 +1178,8 @@ def select(report: dict[str, Any], detectors: list[str], top: int | None,
                         **{k: m[k] for k in ("unbuilt", "removed") if m.get(k)}},
             "detectors": [{"id": d["id"], "rows": len(d.get("rows") or []),
                            "params_source": d.get("params_source"),
-                           "error": d.get("error")}
+                           "error": d.get("error"),
+                           "checked": d.get("checked")}
                           for d in report.get("detectors") or []],
         }
     out: dict[str, Any] = {}
@@ -1715,97 +1202,3 @@ def select(report: dict[str, Any], detectors: list[str], top: int | None,
     return out
 
 
-def _markers_lines(markers: dict[str, Any]) -> list[str]:
-    """The project's own names, measured — above the findings, whatever fired.
-
-    A detector shows a marker only where a threshold says so, and an agent
-    that planted one wants the number every time. Absent names are listed
-    rather than dropped: a `domains` entry the window never held is a map
-    pointing at something this scenario does not run.
-    """
-    rows = markers.get("rows") or []
-    absent = markers.get("absent") or []
-    if not rows and not absent:
-        return []
-    out = ["## Markers"]
-    prefix = markers.get("prefix")
-    out.append(f"_the names `domains` lists and the `{prefix}` ones; medians per run, "
-               f"self time with children subtracted_" if prefix else
-               "_the names `domains` lists; medians per run_")
-    out.append("")
-    if rows:
-        # A marker that never closed is a floor, and the table says so.
-        shown = [{**r, **{c: f"≥ {r[c]}" for c in ("self_ms", "total_ms", "max_ms")
-                          if r.get(c) is not None}} if r.get("unfinished") else r
-                 for r in rows]
-        out.append(table.render(shown, order=COLUMNS,
-                                headers={**HEADERS, "location": "Marker", "detail": "Threads"},
-                                skip=HIDDEN))
-        out.append("")
-        if any(r.get("unfinished") for r in rows):
-            out.append("≥ — the marker never closed: its end did not run, or the "
-                       "recording stopped first. The number runs to the end of "
-                       "the window and is a floor.")
-            out.append("")
-    if absent:
-        out.append("Not in the window: " + ", ".join(f"`{g}`" for g in absent)
-                   + " — listed in `domains`, never seen in this scenario.")
-        out.append("")
-    return out
-
-
-def _config_line(report: dict[str, Any]) -> str | None:
-    """Which config, and where the thresholds came from — one line.
-
-    A report against calibrated numbers and one against the shipped defaults
-    look identical otherwise, and the difference decides whether "silent"
-    means clean or means the bar was set above the problem.
-    """
-    cfg = report.get("config")
-    sources = {d.get("params_source", "default") for d in report["detectors"]}
-    if not cfg and sources == {"default"}:
-        return None
-    parts = []
-    if cfg and cfg.get("path"):
-        parts.append(f"`{cfg['path']}`" + (f" (sha {cfg['sha']})" if cfg.get("sha") else ""))
-    if cfg and cfg.get("local"):
-        parts.append(f"local `{cfg['local']}`")
-    if cfg and cfg.get("defaults"):
-        parts.append("thresholds: **built-in defaults** (`--defaults`, the config's "
-                     "detectors section ignored)")
-    else:
-        def counted(part: str) -> int:
-            return sum(1 for d in report["detectors"]
-                       if part in d.get("params_source", "").split("+"))
-        n_cfg, n_own, n_cli = counted("config"), counted("scenario"), counted("cli")
-        n_all = len(report["detectors"])
-        if n_cfg == 0 and n_own == 0 and n_cli == 0:
-            parts.append("thresholds: built-in defaults")
-        else:
-            bits = []
-            if n_cfg:
-                bits.append(f"from the config for {n_cfg}")
-            if n_own:
-                # A scenario's own `detectors:`, laid over the config's for it.
-                who = f"scenario `{report['scenario']}`" if report.get("scenario") else "the scenario"
-                bits.append(f"{who}'s own for {n_own}")
-            if bits:
-                bits[0] += f" of {n_all} detectors"
-            if n_cli:
-                bits.append(f"`--set` on {n_cli}")
-            parts.append("thresholds: " + ", ".join(bits))
-    return "Config: " + " · ".join(parts)
-
-
-def _source_note(d: dict[str, Any]) -> str:
-    src = d.get("params_source", "default")
-    if src == "default":
-        return ""
-    note = f" — from the {src.replace('+', ' + ')}"
-    if d.get("defaults"):
-        note += f", defaults would be {d['defaults']}"
-    return note
-
-
-def _table(rows: list[dict[str, Any]]) -> str:
-    return table.render(rows, order=COLUMNS, headers=HEADERS, skip=HIDDEN)

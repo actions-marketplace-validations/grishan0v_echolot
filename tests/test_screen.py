@@ -49,7 +49,7 @@ def test_the_screen_as_dumpsys_says_it() -> None:
     check("dark", s.dark)
     check("said in words", s.said() == "dozing, locked, not charging", s.said())
     check("on and unlocked", screen.parse(SCREEN_ON) == screen.Screen(
-        wakefulness="Awake", locked=False, powered=True, stay_on=True))
+        wakefulness="Awake", locked=False, powered=True, stay_on=True, status=2))
     check("an older platform's line for the lock screen",
           screen.parse("mWakefulness=Awake\nmShowingLockscreen=true\n").locked is True)
     check("the keyguard's own monitor",
@@ -171,8 +171,9 @@ def test_a_launch_behind_a_lock_that_came_down_stops_at_that_repeat(tmp_path, ad
     kinds = adb.kinds()
     check("the second recording waited out and removed, and never pulled",
           kinds.count("pull") == 1 and kinds[-2:] == ["screen", "rm"], kinds)
-    check("the first repeat's trace is kept",
-          sorted(p.name for p in out.iterdir()) == ["startup_iter000.perfetto-trace"],
+    check("the first repeat's trace is kept, with the account collect keeps beside it",
+          sorted(p.name for p in out.iterdir())
+          == ["startup_iter000.perfetto-trace", "startup_iter000.perfetto-trace.recording.json"],
           list(out.iterdir()))
 
 
@@ -191,12 +192,14 @@ def test_a_launch_that_measured_no_start_on_an_unlocked_screen_is_kept_and_said(
 def test_without_a_force_stop_an_unknown_launch_is_not_read_against_the_screen(
         tmp_path, adb) -> None:
     """`reset_policy: none` launches into an app that may be in front, and
-    the system answers `UNKNOWN` for a launch that started nothing."""
+    the system answers `UNKNOWN` for a launch that started nothing. The
+    screen is not the reason, and the line says what is (#593)."""
     adb.script["start"] = [AM_START_UNMEASURED]
     said: list[str] = []
     runner.collect(PACKAGE, tmp_path / "traces", 1, section={"reset_policy": "none"},
                    name="startup", log=said.append)
-    check("no read after the launch", adb.kinds()[-3:] == ["start", "wait", "pull"],
+    check("no read after the launch", adb.kinds()[-4:] == ["start", "wait", "pull", "rm"],
           adb.kinds())
-    check("and no line about it", not any("measured no start" in line for line in said),
-          said)
+    check("and the line blames the app in front, not the screen",
+          any("measured no start: the app was still in front" in line for line in said)
+          and not any("with the screen on" in line for line in said), said)

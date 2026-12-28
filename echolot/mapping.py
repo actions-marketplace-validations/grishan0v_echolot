@@ -15,9 +15,17 @@ documentation:
 
 - methods go in `obfuscated_methods`. `obfuscated_members` is for fields, and
   a method put there is never looked at;
-- the packet names the package, and a frame is matched to it by its file's
-  path on the device, `/data/app/~~…/com.example.app-…/base.apk`, or, for
-  code the JIT compiled, by its process;
+- the packet names no package, and so applies to the frames of every one
+  (#576). A packet that names one is matched to a frame by the package in
+  its file's path on the device, `/data/app/~~…/com.example.app-…/base.apk`,
+  and a benchmark build installed under a suffix of its own,
+  `com.example.app.benchmark`, while `project.package` stays the release's,
+  got none of its frames named back. The trace says which package was
+  installed, and the packet has to go in before the trace is read. Code the
+  JIT compiled was matched whatever its package even then, by its file,
+  `memfd:jit-cache`. A frame of another app is renamed too where its class
+  and method have a minified name this mapping lists; the report reads only
+  the measured process's stacks (stacks.py, `analyze._names_info`);
 - a frame of a renamed class whose method the packet does not list keeps its
   minified name, so every method of a renamed class goes in;
 - one minified name for several methods — R8 gives overloads one name —
@@ -28,7 +36,9 @@ documentation:
 A large app's mapping takes seconds to read. A synthetic one of 125 MB, with
 60,000 classes, took 4.6 s to read and 0.9 s to pack, and a trace loaded
 1.5 s slower with it. So it is read once per process, whatever the number of
-traces.
+traces, and the packet is kept in the project's `.echolot/cache/mapping/`
+for the next process: every `analyze` of an investigation reads the same
+build's mapping (#558). See `packet_for`.
 
 The runtime also writes frames as text, and trace_processor touches none of
 them: both sides of a lock in ART's contention slice, and every thread of an
@@ -54,9 +64,15 @@ Every one of those frames comes back here as R8's own `retrace` names it.
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import hashlib
 import json
+import os
 import re
+import tempfile
+import threading
+import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -119,8 +135,11 @@ def read(path: Path) -> Classes:
     return kept
 
 
-def packet(package: str, classes: Classes) -> bytes:
-    """One trace packet that names the classes back, for `package`'s frames.
+def packet(classes: Classes) -> bytes:
+    """One trace packet that names the classes back, in the frames of any package.
+
+    No `package_name`: trace_processor applies such a packet to every
+    package, the installed one whatever its suffix (see the module's notes).
 
     perfetto's protobuf classes are imported here rather than at the top: they
     bring protobuf with them, and every command imports this module through
@@ -130,7 +149,6 @@ def packet(package: str, classes: Classes) -> bytes:
 
     trace = pb.Trace()
     mapping = trace.packet.add().deobfuscation_mapping
-    mapping.package_name = package
     for minified in sorted(classes):
         real, methods = classes[minified]
         entry = mapping.obfuscated_classes.add()
@@ -142,15 +160,106 @@ def packet(package: str, classes: Classes) -> bytes:
     return trace.SerializeToString()
 
 
-def packet_for(path: Path, package: str) -> bytes:
-    """The packet for a mapping file, read once while the file stays the same."""
+def packet_for(path: Path, project: Path | None = None) -> bytes:
+    """The packet for a mapping file, read once while the file stays the same.
+
+    Once with traces read side by side too (#488): every worker asks for it as
+    it opens its trace, and without the lock each read the whole file.
+
+    And once across processes, where `project` has an `.echolot/`: the packet
+    is kept in its `cache/mapping/` and read back by the next `analyze` (#558).
+    Wikipedia's Android app, built for a benchmark, wrote a mapping of 158 MB
+    with 9,588 renamed classes. Reading and packing it took 1.3 to 6.5 s on
+    an M3 Pro, by how busy the machine was; the packet was 11.8 MB, 2.2 MB
+    compressed, and came back in 70 ms, 60 of them the hash of the mapping.
+    `analyze` of one cold start with it went from 3.8 s to 1.9 s. Kept by
+    the mapping's contents and this module's own code rather than by the
+    file's time and size: a build that rewrote the mapping within the clock's
+    tick, or a mapping copied over another, would otherwise get the packet of
+    the one before, and the hash costs a twentieth of what it saves. A
+    project without `.echolot/` gets none made for it, and a cache that
+    cannot be read or written is read past: the packet is built as it was
+    before there was one.
+    """
     stat = path.stat()
-    return _packet_for(path.resolve(), stat.st_mtime_ns, stat.st_size, package)
+    with _packet_lock:
+        return _packet_for(path.resolve(), stat.st_mtime_ns, stat.st_size,
+                           project.resolve() / ".echolot" if project else None)
+
+
+_packet_lock = threading.Lock()
 
 
 @functools.lru_cache(maxsize=2)
-def _packet_for(path: Path, mtime_ns: int, size: int, package: str) -> bytes:
-    return packet(package, read(path))
+def _packet_for(path: Path, mtime_ns: int, size: int, echolot: Path | None) -> bytes:
+    if echolot is None or not echolot.is_dir():
+        return packet(read(path))
+    folder = echolot / CACHE
+    try:
+        key = _key(path)
+    except OSError:
+        return packet(read(path))
+    kept = _kept(folder, key)
+    if kept is not None:
+        return kept
+    built = packet(read(path))
+    _keep(folder, key, built)
+    return built
+
+
+# Where a project keeps the packets, under its `.echolot/`, and how many: an
+# investigation goes back and forth between two builds, and a mapping of
+# 158 MB kept 2.2 MB.
+CACHE = Path("cache") / "mapping"
+KEEP = 4
+
+
+def _key(path: Path) -> str:
+    """What names a kept packet: the mapping's contents and the code that
+    reads and packs it, so that a change to either is a packet of its own."""
+    digest = hashlib.sha256(_code())
+    with path.open("rb") as text:
+        while chunk := text.read(1 << 20):
+            digest.update(chunk)
+    return digest.hexdigest()[:32]
+
+
+@functools.cache
+def _code() -> bytes:
+    return Path(__file__).read_bytes()
+
+
+def _kept(folder: Path, key: str) -> bytes | None:
+    """The packet kept under `key`, or None: none kept, or one cut short.
+
+    A file cut short does not decompress, and is built again.
+    """
+    file = folder / f"{key}.z"
+    try:
+        data = zlib.decompress(file.read_bytes())
+        os.utime(file)   # kept longest by the last use, not the first
+    except (OSError, zlib.error):
+        return None
+    return data
+
+
+def _keep(folder: Path, key: str, data: bytes) -> None:
+    """Keeps a packet, written whole or not at all, and the newest `KEEP`."""
+    tmp = None
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".", suffix=".part")
+        with os.fdopen(fd, "wb") as out:
+            out.write(zlib.compress(data, 1))
+        os.replace(tmp, folder / f"{key}.z")
+        tmp = None
+        kept = sorted(folder.glob("*.z"), key=lambda f: f.stat().st_mtime_ns, reverse=True)
+        for old in kept[KEEP:]:
+            old.unlink(missing_ok=True)
+    except OSError:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
 
 
 def minified(method: str) -> bool:
@@ -208,6 +317,10 @@ class Frame:
     method: str
     file: str
     line: int | None
+    # The file is echolot's guess, `<Class>.java`, for a class the mapping
+    # gives no source file: not something the build wrote, so a checkout
+    # that has `<Class>.kt` instead does not disagree with it.
+    guessed: bool = field(default=False, compare=False)
 
     @property
     def symbol(self) -> str:
@@ -231,9 +344,13 @@ class Retraced:
     name.
 
     `outside` is a frame the mapping has no place for: its line in no range
-    of its method, or its method not in its class at all. The mapping of the
-    build that wrote the frame never leaves one, and another build's leaves
-    many. Such a frame gets its class back and keeps R8's method name, as
+    of its method, or its method not in its class at all. A line below the
+    method's first range is not that: it is the method's entry, which R8
+    writes no range for, and the frame is the method with no line (see
+    `_entry`). The mapping of the
+    build that wrote the frame leaves one now and then, in a synthetic class
+    R8 merged, and another build's leaves many (see `another_build`). Such a
+    frame gets its class back and keeps R8's method name, as
     R8's `retrace` writes it, and no line: R8's line of a method nobody can
     name points nowhere.
     """
@@ -324,6 +441,13 @@ class Retracer:
             if held:
                 return Retraced(tuple(tuple(self._frame(named, r, line) for r in chain)
                                       for chain in held))
+            entry: list[Frame] = []
+            for chain in _entry(chains, line):
+                frame = self._frame(named, chain[-1], None)
+                if frame not in entry:
+                    entry.append(frame)
+            if entry:
+                return Retraced(tuple((frame,) for frame in entry))
         elif chains:
             outer: list[Frame] = []
             for chain in chains:
@@ -331,12 +455,14 @@ class Retracer:
                 if frame not in outer:
                     outer.append(frame)
             return Retraced(tuple((frame,) for frame in outer))
-        return Retraced(((Frame(named.real, method, self._file(named.real), None),),),
+        return Retraced(((Frame(named.real, method, self._file(named.real), None,
+                                guessed=self._guessed(named.real)),),),
                         outside=True)
 
     def _frame(self, named: _Named, r: Range, line: int | None) -> Frame:
         cls = r.owner or named.real
-        return Frame(cls, r.name, self._file(cls), r.original(line))
+        return Frame(cls, r.name, self._file(cls), r.original(line),
+                     guessed=self._guessed(cls))
 
     def _file(self, cls: str) -> str:
         """The file a class was written in: the mapping's word, else R8's guess.
@@ -348,6 +474,10 @@ class Retracer:
         outer = cls.split("$", 1)[0]
         return self._files.get(cls) or self._files.get(outer) \
             or outer.rsplit(".", 1)[-1] + ".java"
+
+    def _guessed(self, cls: str) -> bool:
+        """Whether `_file` had to guess: the mapping names no file for the class."""
+        return not (self._files.get(cls) or self._files.get(cls.split("$", 1)[0]))
 
 
 def _chains(ranges: list[Range]) -> list[list[Range]]:
@@ -365,6 +495,24 @@ def _chains(ranges: list[Range]) -> list[list[Range]]:
         else:
             out.append([r])
     return out
+
+
+def _entry(chains: list[list[Range]], line: int) -> list[list[Range]]:
+    """The chains a line below every range of the method is the entry of.
+
+    R8 writes no range for a method's prologue, and a `synchronized`
+    method's prologue is its `monitor-enter`: a thread blocked entering
+    it is printed at the line before the method's first range (#1308).
+    Such a line is the method's, with no source line to give, and only
+    the method whose range starts lowest can be entered there. A line
+    past the last range, or in a gap between two, is no prologue: it
+    stays without a place, which is what another build's mapping leaves
+    (see `another_build`).
+    """
+    firsts = [c[0].first for c in chains if c[0].first is not None]
+    if not firsts or line >= min(firsts):
+        return []
+    return [c for c in chains if c[0].first == min(firsts)]
 
 
 def _ours(chains: list[list[Range]], method: str, file: str | None,
@@ -411,6 +559,44 @@ def map_id(file: str | None) -> str | None:
     return file[len(_MAP_ID):] or None if file and file.startswith(_MAP_ID) else None
 
 
+# A mapping from another build is told by the frames it has no place for:
+# a line no range of the method holds, or a method the class lacks. The
+# right one leaves few of them, but not none. In a field test it left one of
+# the two frames of a lock: R8 merged lambdas of several classes into one
+# synthetic class and wrote no range for the line the runtime printed, while
+# the other frame, in a class of the same kind, came back right (#913). Over
+# two frames that one was half of them. So one frame without a place is no
+# sign of anything, and from two a tenth of the frames is a warning, as it is
+# for the sampled methods (`render.MINIFIED_SHARE`). A frame named after the
+# mapping it is read with, `r8-map-id-<id>` and its `pg_map_id`, settles it
+# the other way: the mapping is that build's, whatever its ranges miss.
+OUTSIDE_SHARE = 0.10
+
+
+def another_build(frames: int, outside: int, matched: str | None = None) -> bool:
+    """Whether the frames a mapping had no place for say it is another build's.
+
+    `frames` were retraced and `outside` of them had no place; `matched` is
+    the mapping's id when the frames carry it (see `Batch.matched`).
+    """
+    return not matched and outside >= 2 and outside >= OUTSIDE_SHARE * frames
+
+
+def no_place(outside: int, matched: str | None = None) -> str:
+    """The sentence for the frames a mapping had no place for, when that is
+    not a warning (see `another_build`)."""
+    line = (f"{outside} had no place in it and keep{'s' if outside == 1 else ''} "
+            f"R8's method name.")
+    if matched:
+        line += (f" The frames name their files after this mapping, "
+                 f"`{short_id(matched)}`, so it is this build's: R8 left "
+                 f"{'that line' if outside == 1 else 'those lines'} out of its ranges.")
+    elif outside == 1:
+        line += (" One such frame says nothing about the build: the right "
+                 "mapping can leave one too, in a synthetic class R8 merged.")
+    return line
+
+
 @dataclass
 class Batch:
     """The frames of one report, retraced together (see `retrace_frames`)."""
@@ -419,6 +605,10 @@ class Batch:
     # The map id the frames carry and the mapping's own, when no frame
     # carries the mapping's: another build's mapping, and nothing retraced.
     foreign: tuple[str, str] | None = None
+    # The mapping's own id, when the frames name their files after it: the
+    # mapping is the build's, and a frame it has no place for says nothing
+    # against it (see `another_build`).
+    matched: str | None = None
 
     @property
     def outside(self) -> int:
@@ -438,13 +628,16 @@ def retrace_frames(path: Path, frames: dict[str, tuple[str, str, str | None, int
     elsewhere — the sampled methods the mapping named back. And a build that
     names its files after the mapping, `r8-map-id-<id>`, says which mapping
     it has: when no frame carries this mapping's `pg_map_id`, the mapping is
-    another build's, and every frame stays as it was written. `also` are
-    classes to read for other reasons, a monitor's.
+    another build's, and every frame stays as it was written; when one does,
+    the mapping is the build's (`Batch.matched`). `also` are classes to read
+    for other reasons, a monitor's.
     """
     reader = retracer(path, {cls for cls, *_ in frames.values()} | set(also))
     ids = {i for i in (map_id(file) for _, _, file, _ in frames.values()) if i}
     mine = reader.map_id
-    if ids and mine and not any(i.startswith(mine) or mine.startswith(i) for i in ids):
+    matched = mine if ids and mine and any(i.startswith(mine) or mine.startswith(i)
+                                           for i in ids) else None
+    if ids and mine and not matched:
         return Batch(reader, {}, (sorted(ids)[0], mine))
     by_line = minified or any(reader.written(cls, method, file)
                               for cls, method, file, _ in frames.values())
@@ -453,7 +646,7 @@ def retrace_frames(path: Path, frames: dict[str, tuple[str, str, str | None, int
         got = reader.retrace(cls, method, file, line, by_line)
         if got is not None:
             traced[text] = got
-    return Batch(reader, traced)
+    return Batch(reader, traced, matched=matched)
 
 
 def retracer(path: Path, classes: Iterable[str]) -> Retracer:

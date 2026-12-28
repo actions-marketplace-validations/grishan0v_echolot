@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Draws the README's tables from their sources.
 
-    python docs/assets/render.py              write the README's sample report, then
+    python docs/assets/render.py              write the sample report and the tables' words, then
                                               every table next to this file
     python docs/assets/render.py --preview D  also write the README as pages into D:
                                               light and dark, desktop and phone
@@ -13,11 +13,14 @@ The words in them come from where the tool keeps them: the detectors' table
 from each detector's `@title`, the heading its section has in the report, in
 the order DETECTOR_ORDER gives, and the questions from ASK below.
 tests/test_readme_pictures.py draws everything again and fails when a
-committed file differs.
+committed file differs. The detectors' table is in the README; the one of
+what to type in the agent is in docs/agent-layer.md, beside the plugin's
+install (SHOWN_IN).
 
-The README's sample report is not written by hand either: it is what `analyze`
-prints for the demo app (echolot/demo.py). tests/test_doc_samples.py renders
-it again and fails when the README's copy differs.
+The sample report is not written by hand either: it is what `analyze`
+prints for the demo app (echolot/demo.py), in docs/analysing.md and its
+translations. tests/test_doc_samples.py renders it again and fails when the
+page's copy differs.
 
 The rules every picture follows are in docs/assets/README.md.
 """
@@ -31,9 +34,12 @@ import sys
 import textwrap
 from pathlib import Path
 
+import yaml
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 README = ROOT / "README.md"
+LANGUAGES_FILE = ROOT / "docs" / "languages.yml"
 DETECTORS = ROOT / "echolot" / "sql" / "detectors"
 # Where the README names every picture: PyPI resolves nothing relative.
 RAW = "https://raw.githubusercontent.com/grishan0v/echolot/main/docs/assets/"
@@ -55,6 +61,9 @@ THEMES = {
                  page="#0D1117"),
 }
 
+# The line a table's words are folded under, below its picture.
+AS_TEXT = "The table as text"
+
 # What to type in the agent, by what a person arrives with: (when, what to
 # type, what it needs). The first row is the first run, which sets the
 # project up.
@@ -75,7 +84,7 @@ DETECTOR_ORDER = [
     "main_thread_block", "main_thread_outlier", "app_init", "anr_risk", "anr",
     "monitor_contention", "binder_txn", "io_wait", "runnable_starvation",
     "main_thread_waits", "main_thread_kernel_waits", "gc_pressure", "frame_jank",
-    "composables",
+    "composables", "recomposition_causes",
     "uninstrumented_cpu", "repeated_work",
 ]
 
@@ -90,6 +99,12 @@ RETIRED = (
     "logo-light.png", "loop-dark.svg", "loop-light.svg", "session.svg",
     "versus-dark.svg", "versus-light.svg",
 )
+
+
+# Where each table is shown: "README" is the language's README, any other
+# name a page of the language's docs. The sample report is on SAMPLE_PAGE.
+SHOWN_IN = {"ask": "agent-layer.md", "detectors": "README"}
+SAMPLE_PAGE = "analysing.md"
 
 
 # --- where the words come from ------------------------------------------------
@@ -239,27 +254,67 @@ def narrow_table(rows, *, lead: Kind, rest: Kind, title, gid):
                style=follows_the_theme(THEMES["light"], THEMES["dark"]))
 
 
-def tables() -> dict[str, dict]:
+def _load_languages() -> tuple[str, dict[str, dict]]:
+    data = yaml.safe_load(LANGUAGES_FILE.read_text(encoding="utf-8"))
+    return data["default"], data["languages"]
+
+
+def tables(lang: str = "en") -> dict[str, dict]:
     """The README's tables, by the name their files start with: the words, and
     the type of each column at the README's width and at a phone's."""
+    default, langs = _load_languages()
+    if lang == default:
+        return {
+            "ask": dict(
+                title="What to type in the agent, by the problem you arrive with",
+                as_text=AS_TEXT,
+                labels=("WHEN", "WHAT TO TYPE"), rows=ASK, split=300, row=58,
+                lead=(SANS, 16, "ink", 400), rest=(MONO, 14.5, "accent", 500),
+                narrow=((SANS, 16, "ink", 400), (MONO, 13.5, "accent", 500))),
+            "detectors": dict(
+                title="The detectors, and what each one catches",
+                as_text=AS_TEXT,
+                labels=("DETECTOR", "WHAT IT CATCHES"), rows=detector_rows(), split=260, row=46,
+                lead=(MONO, 14.5, "accent", 500), rest=(SANS, 15.5, "ink", 400),
+                narrow=((MONO, 14, "accent", 500), (SANS, 14.5, "ink", 400))),
+        }
+
+    cfg = langs[lang]["tables"]
+    ask_cfg = cfg["ask"]
+    det_cfg = cfg["detectors"]
+    base_detectors = detector_rows()
+    desc_map = det_cfg["descriptions"]
+    missing = sorted({det_id for det_id, _, _ in base_detectors} - set(desc_map))
+    extra = sorted(set(desc_map) - {det_id for det_id, _, _ in base_detectors})
+    if missing or extra:
+        raise SystemExit(
+            f"docs/languages.yml ({lang}): detectors descriptions disagree with "
+            f"DETECTOR_ORDER — missing: {missing or 'none'}, extra: {extra or 'none'}"
+        )
     return {
         "ask": dict(
-            title="What to type in the agent, by the problem you arrive with",
-            labels=("WHEN", "WHAT TO TYPE"), rows=ASK, split=300, row=58,
+            title=ask_cfg["title"],
+            as_text=cfg["as_text"],
+            labels=tuple(ask_cfg["labels"]),
+            rows=[tuple(r) for r in ask_cfg["rows"]],
+            split=300, row=58,
             lead=(SANS, 16, "ink", 400), rest=(MONO, 14.5, "accent", 500),
             narrow=((SANS, 16, "ink", 400), (MONO, 13.5, "accent", 500))),
         "detectors": dict(
-            title="The detectors, and what each one catches",
-            labels=("DETECTOR", "WHAT IT CATCHES"), rows=detector_rows(), split=260, row=46,
+            title=det_cfg["title"],
+            as_text=cfg["as_text"],
+            labels=tuple(det_cfg["labels"]),
+            rows=[(det_id, desc_map[det_id], None) for det_id, _, _ in base_detectors],
+            split=260, row=46,
             lead=(MONO, 14.5, "accent", 500), rest=(SANS, 15.5, "ink", 400),
             narrow=((MONO, 14, "accent", 500), (SANS, 14.5, "ink", 400))),
     }
 
 
-def pictures() -> dict[str, str]:
-    """Every picture this script draws, by file name."""
+def pictures(lang: str = "en") -> dict[str, str]:
+    """Every picture this script draws for `lang`, by file name."""
     out = {}
-    for name, t in tables().items():
+    for name, t in tables(lang).items():
         out[f"{name}-wide.svg"] = wide_table(
             t["labels"], t["rows"], split=t["split"], lead=t["lead"], rest=t["rest"],
             title=t["title"], gid=name, row=t["row"])
@@ -270,19 +325,63 @@ def pictures() -> dict[str, str]:
 
 
 def alt(table: dict) -> str:
-    """A table in words, for whoever does not see the picture: a screen reader,
-    a search, a page with its images off."""
-    rows = " ".join(f"{first}: {second}{f' ({note})' if note else ''}."
-                    for first, second, note in table["rows"])
-    return f"{table['title']}. {rows}"
+    """One sentence that names the table, for whoever does not see the
+    picture. Its rows follow the picture as text (`in_words`): written into
+    the alt, they were 966 characters a screen reader says in one breath,
+    with no way to skip a row, and a wall of text wherever the alt shows
+    (#411)."""
+    return f"{table['title']}."
 
 
-_ALT = re.compile(r'(<img alt=")([^"]*)(" src="' + re.escape(RAW) + r'([a-z]+)-wide\.svg")')
+def _cell(s: str, code: bool) -> str:
+    """One cell as Markdown: code where the picture sets it in monospace."""
+    if not code:
+        return re.sub(r"([\\`*_\[\]<>])", r"\\\1", s)
+    if "`" in s:
+        raise SystemExit(f"a cell the table sets as code holds a backtick: {s!r}")
+    return f"`{s}`"
 
 
-def with_alts(readme: str) -> str:
-    """The README with each table picture's alt text written from its rows."""
-    known, found = tables(), set()
+def in_words(table: dict) -> str:
+    """The table as a list, a row an item, folded under its picture: a screen
+    reader, a search and a page with its images off get every word, and a
+    reader who sees the picture gets one line they can open."""
+    lead, rest = table["lead"][0] == MONO, table["rest"][0] == MONO
+    items = "\n".join(
+        f"- {_cell(first, lead)}: {_cell(second, rest)}"
+        + (f" ({_cell(note, False)})" if note else "")
+        for first, second, note in table["rows"])
+    return f"<details>\n<summary>{table['as_text']}</summary>\n\n{items}\n\n</details>\n"
+
+
+def shown_on(page: str) -> set[str]:
+    """The tables `page` shows: "README", or a docs page by its file name."""
+    return {name for name, where in SHOWN_IN.items() if where == page}
+
+
+def page_path(lang: str, page: str) -> Path:
+    """Where `page` is for `lang`: its README, or the page in its docs folder."""
+    _, langs = _load_languages()
+    info = langs[lang]
+    if page == "README":
+        return ROOT / info["readme"]
+    docs_dir = info["docs_dir"]
+    return ROOT / "docs" / (page if docs_dir in (".", "") else f"{docs_dir}/{page}")
+
+
+def with_words(text_: str, lang: str = "en", page: str = "README") -> str:
+    """`page`'s text with each table picture's alt text, and its words under
+    it, written from its rows."""
+    default, _ = _load_languages()
+    prefix = RAW if lang == default else f"{RAW}{lang}/"
+    pattern = re.compile(
+        r'(<img alt=")([^"]*)(" src="' + re.escape(prefix) + r'([a-z]+)-wide\.svg"[^>]*>\n'
+        r"\s*</picture>\n\s*</p>\n)"
+        r"(\n<details>\n<summary>[^<\n]*</summary>\n.*?\n</details>\n)?",
+        re.S,
+    )
+    known = {name: t for name, t in tables(lang).items() if name in shown_on(page)}
+    found: set[str] = set()
 
     def words(match: re.Match) -> str:
         name = match.group(4)
@@ -292,11 +391,12 @@ def with_alts(readme: str) -> str:
         said = alt(known[name])
         for raw, escaped in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ('"', "&quot;")):
             said = said.replace(raw, escaped)
-        return match.group(1) + said + match.group(3)
+        return match.group(1) + said + match.group(3) + "\n" + in_words(known[name])
 
-    new = _ALT.sub(words, readme)
+    new = pattern.sub(words, text_)
     if found != set(known):
-        raise SystemExit(f"README.md: no <img> shows the table {sorted(set(known) - found)}")
+        where = page_path(lang, page).relative_to(ROOT)
+        raise SystemExit(f"{where}: no <img> shows the table {sorted(set(known) - found)}")
     return new
 
 
@@ -350,23 +450,42 @@ def write_preview(target: Path) -> list[Path]:
 SAMPLE = re.compile(r"^```markdown\n# Marker Report\n.*?^```", re.S | re.M)
 
 
-def write_readme() -> bool:
-    """The README's parts this script writes: the sample report, rendered from
-    the demo app, and the alt text of each table. True when either changed."""
+def write_readme(lang: str | None = None) -> bool:
+    """The parts of the README and the docs this script writes: the sample
+    report, rendered from the demo app, and each table's alt text and words.
+    True when anything changed."""
     sys.path.insert(0, str(ROOT))
     from echolot import demo, recorder
     from echolot import report as report_mod
 
     with recorder.isolated():
         rendered = report_mod.to_markdown(demo.report()).rstrip("\n")
-    text_ = README.read_text(encoding="utf-8")
-    if not SAMPLE.search(text_):
-        raise SystemExit("README.md: the ```markdown block holding the sample report is gone")
-    new = with_alts(SAMPLE.sub(lambda _: f"```markdown\n{rendered}\n```", text_, count=1))
-    if new == text_:
-        return False
-    README.write_text(new, encoding="utf-8")
-    return True
+
+    default, langs = _load_languages()
+    targets = [lang] if lang is not None else list(langs)
+    changed = False
+    for code in targets:
+        info = langs[code]
+        if code != default and "tables" not in info:
+            continue
+        for page in sorted({*SHOWN_IN.values(), SAMPLE_PAGE}):
+            path = page_path(code, page)
+            if not path.is_file():
+                continue
+            text_ = path.read_text(encoding="utf-8")
+            new = text_
+            if page == SAMPLE_PAGE:
+                if not SAMPLE.search(new):
+                    raise SystemExit(
+                        f"{path.relative_to(ROOT)}: the ```markdown block holding the "
+                        "sample report is gone")
+                new = SAMPLE.sub(lambda _: f"```markdown\n{rendered}\n```", new, count=1)
+            if shown_on(page):
+                new = with_words(new, lang=code, page=page)
+            if new != text_:
+                path.write_text(new, encoding="utf-8")
+                changed = True
+    return changed
 
 
 def main(argv: list[str]) -> int:
@@ -377,10 +496,16 @@ def main(argv: list[str]) -> int:
                              "desktop and phone")
     args = parser.parse_args(argv)
     if write_readme():
-        print(f"→ {README} (the sample report, the tables' alt text)")
-    for name, body in pictures().items():
-        (HERE / name).write_text(body, encoding="utf-8")
-        print(f"→ {HERE / name}")
+        print("→ updated the sample report and the tables' words")
+    default, langs = _load_languages()
+    for code, info in langs.items():
+        if code != default and "tables" not in info:
+            continue
+        out_dir = HERE if code == default else HERE / code
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for name, body in pictures(code).items():
+            (out_dir / name).write_text(body, encoding="utf-8")
+            print(f"→ {out_dir / name}")
     if args.preview is not None:
         for page in write_preview(args.preview):
             print(f"→ {page}")

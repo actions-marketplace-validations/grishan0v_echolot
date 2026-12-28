@@ -8,7 +8,8 @@ name: action
 #   its own. A pull request is compared with main, and a push to main with the
 #   run before it;
 # - on the demo's planted change, against the report the first call wrote,
-#   where exactly the lock's two rows have to move;
+#   where exactly the lock's two rows have to move and hold, and the launch,
+#   2% longer, has to read as no clear change;
 # - with the `scenario` input, on the second of two scenarios in one config,
 #   where the report has to be that scenario's: its name, and the window its
 #   anchors cut. It keeps its own report, and compares with the one the last
@@ -18,6 +19,10 @@ name: action
 # action says. The first can only fail on the action breaking: what a pull
 # request changes in the report is that pull request's business, and the
 # comparison is in the job summary for whoever wants to read it.
+#
+# It runs on Linux alone, though docs/compare.md says the action runs on
+# macOS runners too: a macOS runner costs more and can queue for a quarter of
+# an hour before the job is cancelled, and no pull request should wait on it.
 
 on:
   pull_request:
@@ -31,9 +36,12 @@ permissions:
   contents: read
   actions: read
 
+# On main every commit keeps its own run to the end: a merge that cancelled
+# the one before it left that commit with no result and the badge reading
+# "failing" (cancelled is shown as failed).
 concurrency:
-  group: action-${{ github.ref }}
-  cancel-in-progress: true
+  group: action-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   demo:
@@ -41,6 +49,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
@@ -102,6 +112,14 @@ jobs:
           REPORT: ${{ steps.base.outputs.report }}
           COMPARISON: ${{ steps.changed.outputs.comparison }}
           MOVED: ${{ steps.changed.outputs.moved }}
+          HELD: ${{ steps.changed.outputs.held }}
+          HELD_ROWS: ${{ steps.changed.outputs.held-rows }}
+          VERDICT: ${{ steps.changed.outputs.verdict }}
+          HEADLINE: ${{ steps.changed.outputs.headline }}
+          WINDOW_DELTA_MS: ${{ steps.changed.outputs.window-delta-ms }}
+          WINDOW_HOLDS: ${{ steps.changed.outputs.window-holds }}
+          COMPARABLE: ${{ steps.changed.outputs.comparable }}
+          UNLIKE: ${{ steps.changed.outputs.unlike }}
           SCENARIO_REPORT: ${{ steps.scenario.outputs.report }}
         run: |
           test -s "$REPORT" || { echo "::error::the first call left no report.json"; exit 1; }
@@ -111,6 +129,28 @@ jobs:
             exit 1
           fi
           echo "the change moved the lock's two rows, and nothing else"
+          # What a workflow that gates reads: the two rows hold, and the
+          # launch, 2% longer, is no clear change and does not hold, between
+          # two sides alike.
+          python - <<'EOF'
+          import json, os
+          rows = {(r["detector"], r["on_main"]) for r in json.loads(os.environ["HELD_ROWS"])}
+          said = {k: os.environ[k] for k in ("HELD", "VERDICT", "HEADLINE", "WINDOW_HOLDS",
+                                             "COMPARABLE", "UNLIKE")}
+          want = {"HELD": "2", "VERDICT": "no_change", "HEADLINE": "No clear change",
+                  "WINDOW_HOLDS": "false", "COMPARABLE": "true", "UNLIKE": ""}
+          if said != want or rows != {("main_thread_block", True), ("monitor_contention", True)}:
+              print(f"::error::the planted change holds in the lock's two rows on the main thread "
+                    f"and does not move the launch a fifth: want {want}, the action said {said}, "
+                    f"held rows {sorted(rows)}")
+              raise SystemExit(1)
+          if not float(os.environ["WINDOW_DELTA_MS"]) > 0:
+              print(f"::error::the change makes the launch longer, and window-delta-ms is "
+                    f"{os.environ['WINDOW_DELTA_MS']!r}")
+              raise SystemExit(1)
+          print(f"held {said['HELD']}, verdict {said['VERDICT']}, "
+                f"window {os.environ['WINDOW_DELTA_MS']} ms, comparable")
+          EOF
           python - "$SCENARIO_REPORT" <<'EOF'
           import json, sys
           report = json.load(open(sys.argv[1], encoding="utf-8"))

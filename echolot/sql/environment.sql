@@ -54,6 +54,8 @@ SELECT cpu, ts, dur
 FROM _tstate_win
 WHERE state = 'Running' AND cpu IS NOT NULL AND dur > 0;
 
+-- non-overlap-proof: on one CPU, `_on_cpu` holds one Running interval at a
+-- time, and `_cpu_freq` one frequency, each lasting until the next sample.
 DROP TABLE IF EXISTS _freq_on_cpu;
 CREATE VIRTUAL TABLE _freq_on_cpu
 USING SPAN_JOIN(_on_cpu PARTITIONED cpu, _cpu_freq PARTITIONED cpu);
@@ -63,15 +65,34 @@ USING SPAN_JOIN(_on_cpu PARTITIONED cpu, _cpu_freq PARTITIONED cpu);
 -- Two different facts, and only the second one is evidence. A hot device is
 -- not necessarily a slowed device; a cooling device above zero is the kernel
 -- saying out loud that it took capacity away.
+--
+-- A temperature is a value that holds until the next sample too, and the
+-- samples come about a second apart. Read only inside the window, a window
+-- shorter than that held one by chance: of six hot starts and taps of
+-- 394–776 ms, four said the device state was not recorded, though the trace
+-- held 3–10 samples a second apart (#617). So the last sample at or before
+-- the window opened counts for it, as the cooling level's does below, and
+-- `ts` says how old it was.
 DROP VIEW IF EXISTS _thermal_win;
 CREATE VIEW _thermal_win AS
 -- trace_processor names the track after the zone and appends what kind of
 -- track it is. The zone is the part a human recognises.
-SELECT REPLACE(t.name, ' Temperature', '') AS zone, c.value / 1000.0 AS celsius
-FROM counter c
-JOIN counter_track t ON c.track_id = t.id
-WHERE t.type = 'thermal_temperature'
-  AND c.ts >= {{ts_start}} AND c.ts <= {{ts_end}};
+--
+-- The tracks are picked first and the last sample before the window is found
+-- once per track, by a window function. Asked as a subquery per sample, the
+-- question ran for every counter of the trace before the join kept the
+-- temperature ones: 20 s of a 22 s analyze on a Macrobenchmark trace with
+-- 180,000 counters and no temperature at all (#706).
+SELECT zone, celsius, ts FROM (
+    SELECT REPLACE(t.name, ' Temperature', '') AS zone,
+           c.value / 1000.0 AS celsius, c.ts AS ts,
+           MAX(CASE WHEN c.ts <= {{ts_start}} THEN c.ts END)
+               OVER (PARTITION BY c.track_id) AS since
+    FROM counter_track t
+    JOIN counter c ON c.track_id = t.id
+    WHERE t.type = 'thermal_temperature'
+)
+WHERE ts <= {{ts_end}} AND ts >= COALESCE(since, {{ts_start}});
 
 -- A cooling level holds until the device's next sample, as a clock does, and
 -- is read the same way: intervals first, the window after. Filtered by ts
@@ -94,17 +115,22 @@ WHERE dur > 0;
 
 -- --- memory ----------------------------------------------------------------
 --
--- Polled once a second, so a short window holds one sample or none. One
--- sample is still worth printing and zero samples must read as "not
--- recorded"; the CLI tells them apart by the count, which is why it is
--- selected alongside the value.
+-- Polled once a second, so a short window holds one sample or none. Free
+-- memory holds until the next sample, like a temperature above: the last
+-- sample at or before the window opened counts for it, and a recording
+-- without the source is what reads as "not recorded" (#617).
 DROP VIEW IF EXISTS _meminfo_win;
 CREATE VIEW _meminfo_win AS
-SELECT t.name AS key, c.value AS value
-FROM counter c
-JOIN counter_track t ON c.track_id = t.id
-WHERE t.type = 'meminfo'
-  AND c.ts >= {{ts_start}} AND c.ts <= {{ts_end}};
+-- Read the way `_thermal_win` is, and for the same reason (#706).
+SELECT key, value, ts FROM (
+    SELECT t.name AS key, c.value AS value, c.ts AS ts,
+           MAX(CASE WHEN c.ts <= {{ts_start}} THEN c.ts END)
+               OVER (PARTITION BY c.track_id) AS since
+    FROM counter_track t
+    JOIN counter c ON c.track_id = t.id
+    WHERE t.type = 'meminfo'
+)
+WHERE ts <= {{ts_end}} AND ts >= COALESCE(since, {{ts_start}});
 
 -- Major faults are a running total, so the window's cost is the difference
 -- across it and needs two samples to exist at all.
@@ -153,6 +179,9 @@ CREATE VIEW _sample_span AS
 SELECT utid, ts, 1 AS dur, callsite_id
 FROM _samples_win;
 
+-- non-overlap-proof: on one thread, no two samples share a nanosecond, and
+-- `_cpu_by_slice` splits the thread's Running time, which does not overlap
+-- itself, into stretches that do not either.
 DROP TABLE IF EXISTS _samples_by_slice;
 CREATE VIRTUAL TABLE _samples_by_slice
 USING SPAN_JOIN(_sample_span PARTITIONED utid, _cpu_by_slice PARTITIONED utid);

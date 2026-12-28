@@ -21,7 +21,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from echolot import fixture, recorder, runner  # noqa: E402
+from echolot import fixture, journal, recorder, runner  # noqa: E402
 from echolot.config import NO_ANCHOR, Config, ConfigError  # noqa: E402
 from echolot.main import main  # noqa: E402
 from tests.support import check  # noqa: E402
@@ -173,6 +173,49 @@ def test_analyze_measures_the_scenario_it_is_given(tmp_path: Path, trace: Path) 
           windows["loaded"])
 
 
+def test_analyze_measures_the_scenario_the_traces_were_recorded_as(
+        tmp_path: Path, trace: Path) -> None:
+    """A set `collect --scenario loaded` recorded was measured with the first
+    scenario's anchors when `--scenario` was left out (#815). Its account
+    says what it was recorded as, and so does its name for a set from before
+    the account kept it."""
+    from echolot import recording
+    path = write(tmp_path, TWO)
+
+    def end_of(*traces: Path) -> tuple[str, str]:
+        out = tmp_path / f"out-{len(list(tmp_path.iterdir()))}"
+        code, _, err = run("analyze", *map(str, traces), "-c", str(path), "-o", str(out))
+        check("exit 0", code == 0, err[-600:])
+        report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+        return report["window"]["end_anchor"]["glob"], err
+
+    named = tmp_path / "set" / "loaded_iter000.perfetto-trace"
+    named.parent.mkdir()
+    named.write_bytes(trace.read_bytes())
+    end, err = end_of(named)
+    check("by its name: loaded's window, and said", end == "Screen.loaded"
+          and "[i] scenario loaded, the one these traces were recorded as" in err, err[-400:])
+
+    kept = tmp_path / "kept" / "fixture.perfetto-trace"
+    kept.parent.mkdir()
+    kept.write_bytes(trace.read_bytes())
+    recording.write(kept, {"runner": "launch", "scenario": "loaded"})
+    end, _ = end_of(kept)
+    check("by its account, whatever its name", end == "Screen.loaded", end)
+
+    end, err = end_of(trace)
+    check("a trace that says nothing: the first, as before",
+          end == "Screen.firstFrame" and "the first of 2" in err, err[-400:])
+
+    other = tmp_path / "set" / "first_frame_iter001.perfetto-trace"
+    other.write_bytes(b"x" + trace.read_bytes()[1:])
+    code, _, err = run("analyze", str(named), str(other), "-c", str(path),
+                       "-o", str(tmp_path / "mixed"))
+    check("a set recorded as two scenarios: refused, naming both", code == 2
+          and "loaded (1)" in err and "first_frame (1)" in err and "--scenario" in err,
+          err[-400:])
+
+
 def test_a_config_with_one_scenario_says_nothing_new(tmp_path: Path, trace: Path) -> None:
     path = write(tmp_path, {"project": PROJECT,
                             "scenario": {"name": "fixture", "start": {"name": "AppStart"},
@@ -209,7 +252,7 @@ def test_collect_records_the_scenario_with_its_runner(tmp_path: Path, monkeypatc
     monkeypatch.chdir(tmp_path)
     code, _, err = run("collect", "--scenario", "warm")
     check("exit 0", code == 0, err[-600:])
-    names = sorted(p.name for p in (tmp_path / ".echolot/traces").iterdir())
+    names = sorted(p.name for p in (tmp_path / ".echolot/traces").glob("*.perfetto-trace"))
     check("the scenario's traces, as many as its runner asks",
           names == ["warm_iter000.perfetto-trace", "warm_iter001.perfetto-trace"], names)
     check("and its reset: nothing stopped between launches",
@@ -231,8 +274,10 @@ def test_each_scenario_keeps_its_own_report_and_names_itself(tmp_path: Path, tra
     write(tmp_path, TWO)
     analyzed(tmp_path, trace, monkeypatch, "first_frame", "loaded")
     out = tmp_path / ".echolot/out"
-    check("a directory per scenario, and none shared",
-          sorted(p.name for p in out.iterdir()) == ["first_frame", "loaded"],
+    check("a directory per scenario, and no report shared: one journal names them both",
+          sorted(p.name for p in out.iterdir()) == ["first_frame", "history.jsonl", "loaded"]
+          and [line["scenario"] for line in journal.read(out / "history.jsonl").lines]
+          == ["first_frame", "loaded"],
           sorted(p.name for p in out.iterdir()))
     for name, end in (("first_frame", "Screen.firstFrame"), ("loaded", "Screen.loaded")):
         rep = json.loads((out / name / "report.json").read_text(encoding="utf-8"))
@@ -284,6 +329,96 @@ def test_report_reads_the_scenario_it_is_asked_for(tmp_path: Path, trace: Path,
     code, _, err = run("report", "--scenario", "scroll")
     check("one the config lacks: exit 2, in a sentence", code == 2
           and "no such scenario" in err and "Traceback" not in err, err[-300:])
+
+
+def _sha(path: Path, scenario: str | None) -> str | None:
+    return Config.load(path, scenario=scenario).sha
+
+
+def test_the_config_sha_is_what_applies_to_the_scenario(tmp_path: Path) -> None:
+    """An edit to another scenario read as "the config changed" (#928)."""
+    path = write(tmp_path, TWO)
+    before = {name: _sha(path, name) for name in ("first_frame", "loaded")}
+    check("two scenarios, two hashes", before["first_frame"] != before["loaded"], before)
+    edited = json.loads(json.dumps(TWO))
+    edited["scenarios"]["loaded"]["runner"]["command"] = "echo scroll faster"
+    write(tmp_path, edited)
+    check("an edit to `loaded` leaves `first_frame` as it was", _sha(path, "first_frame") == before["first_frame"])
+    check("and is an edit to `loaded`", _sha(path, "loaded") != before["loaded"])
+    check("the first scenario is the one read when none is named", _sha(path, None) == before["first_frame"])
+    after = {name: _sha(path, name) for name in ("first_frame", "loaded")}
+    for section, change in (("project", {"process": "com.example.app:ui"}), ("runner", {"iterations": 5})):
+        moved = json.loads(json.dumps(edited))
+        moved[section] |= change
+        write(tmp_path, moved)
+        now = {name: _sha(path, name) for name in ("first_frame", "loaded")}
+        check(f"an edit to {section} is an edit to every scenario",
+              all(now[name] != after[name] for name in now), (now, after))
+    write(tmp_path, edited)
+    text = path.read_text(encoding="utf-8")
+    path.write_text("# a comment\n" + text.replace("project:", "project:  # the app", 1), encoding="utf-8")
+    check("a comment changes nothing that is measured", _sha(path, "first_frame") == before["first_frame"])
+
+
+def test_compare_does_not_say_the_config_changed_for_another_scenario(tmp_path: Path, trace: Path,
+                                                                       monkeypatch) -> None:
+    """Two rounds of `first_frame`, and only `loaded` edited between them (#928)."""
+    write(tmp_path, TWO)
+    analyzed(tmp_path, trace, monkeypatch, "first_frame")
+    out = tmp_path / ".echolot/out/first_frame"
+    (tmp_path / "before.json").write_bytes((out / "report.json").read_bytes())
+    edited = json.loads(json.dumps(TWO))
+    edited["scenarios"]["loaded"]["runner"]["command"] = "echo scroll faster"
+    write(tmp_path, edited)
+    analyzed(tmp_path, trace, monkeypatch, "first_frame")
+    code, said, err = run("compare", str(tmp_path / "before.json"), str(out / "report.json"))
+    check("compared, and no word of a changed config", code == 0 and "config changed" not in said + err,
+          (said[-800:], err[-400:]))
+
+
+def test_one_scenario_hashes_alike_under_scenario_and_scenarios(tmp_path: Path) -> None:
+    """The page writes `scenario:`; a second journey makes it `scenarios:`.
+    The move alone read as "the config changed" (#1312)."""
+    block = {"start": {"name": "AppStart"}, "end": {"name": "Screen.firstFrame", "_source": "derived"},
+             "budget_ms": 900}
+    top = {"project": PROJECT, "runner": TWO["runner"]}
+
+    def sha(scenarios: dict | None = None, scenario: dict | None = None, pick: str | None = None) -> str | None:
+        raw = {**top, **({"scenario": scenario} if scenario is not None else {"scenarios": scenarios})}
+        return _sha(write(tmp_path, raw), pick)
+
+    one = sha(scenario={"name": "first_frame", **block})
+    check("`scenario:` and the same block under `scenarios:` hash alike",
+          sha({"first_frame": block}, pick="first_frame") == one)
+    check("and so with another scenario beside it",
+          sha({"first_frame": block, "loaded": TWO["scenarios"]["loaded"]}, pick="first_frame") == one)
+    check("a scenario with no name is the one called `run`",
+          sha(scenario=block) == sha({"run": block}, pick="run") == sha(scenario={"name": "run", **block}))
+    for key, value in (("budget_ms", 800), ("end", {"name": "Screen.loaded"}), ("runner", {"iterations": 9})):
+        changed = {**block, key: value}
+        check(f"a change to its {key} changes the hash, written as `scenario:`",
+              sha(scenario={"name": "first_frame", **changed}) != one)
+        check(f"and {key} changed under `scenarios:`", sha({"first_frame": changed}, pick="first_frame") != one)
+    check("a renamed scenario is another", sha({"renamed": block}, pick="renamed") != one)
+    check("a change elsewhere in the file still counts",
+          _sha(write(tmp_path, {**top, "runner": {**TWO["runner"], "iterations": 9},
+                                "scenarios": {"first_frame": block}}), "first_frame") != one)
+
+
+def test_compare_says_nothing_of_the_config_after_scenario_became_scenarios(tmp_path: Path, trace: Path,
+                                                                            monkeypatch) -> None:
+    """A round under `scenario:`, the next under `scenarios:` with one more (#1312)."""
+    block = TWO["scenarios"]["first_frame"]
+    top = {"project": PROJECT, "runner": TWO["runner"]}
+    write(tmp_path, {**top, "scenario": {"name": "first_frame", **block}})
+    analyzed(tmp_path, trace, monkeypatch, None)
+    (tmp_path / "before.json").write_bytes((tmp_path / ".echolot/out/report.json").read_bytes())
+    write(tmp_path, {**top, "scenarios": {"first_frame": block, "loaded": TWO["scenarios"]["loaded"]}})
+    analyzed(tmp_path, trace, monkeypatch, "first_frame")
+    code, said, err = run("compare", str(tmp_path / "before.json"),
+                          str(tmp_path / ".echolot/out/first_frame/report.json"))
+    check("compared, and no word of a changed config", code == 0 and "config changed" not in said + err,
+          (said[-800:], err[-400:]))
 
 
 def test_compare_refuses_two_scenarios(tmp_path: Path, trace: Path, monkeypatch) -> None:
@@ -377,7 +512,25 @@ def test_hunt_refuses_a_scenario_it_cannot_measure(tmp_path: Path, monkeypatch) 
     check("exit 2, in a sentence", code == 2 and "no such scenario" in err, err[-400:])
     check("nothing opened, nothing moved", hunt_mod.load(tmp_path) is None
           and (traces / "loaded_iter000.perfetto-trace").is_file())
-    bare = tmp_path / "bare"
+    # A journey the config does not measure is a scenario to add, and the
+    # refusal says the two shapes one takes (#539).
+    for shape in ("A journey this config does not measure gets a scenario of its own",
+                  "`echolot guide setup`, \"Adding a scenario\"",
+                  "a `command` runner that drives the screen", "400 ms or more a swipe",
+                  "`reset_policy: none`, no `start` or `end`, so the whole recording is the scenario",
+                  "`duration_ms` longer than the script",
+                  "frame-timing macrobenchmark (`FrameTimingMetric`)", "`echolot scan` lists"):
+        check(f"the refusal shows: {shape}", shape in err, err[-1200:])
+    one = {"project": PROJECT, "scenario": {"name": "coldStart", "window": "launch"}}
+    write(tmp_path, one)
+    code, _, err = run("hunt", "--scenario", "feed_scroll", "the list stutters when scrolling")
+    check("with one scenario, the same: exit 2, its name, and the two shapes", code == 2
+          and "this config has one scenario, `coldStart`" in err
+          and "a `command` runner that drives the screen" in err
+          and "frame-timing macrobenchmark" in err and hunt_mod.load(tmp_path) is None, err[-1200:])
+    # Beside the project, not in it: from a folder inside it, the project's
+    # echolot.yml is found above (#721).
+    bare = tmp_path.parent / f"{tmp_path.name}-bare"
     bare.mkdir()
     monkeypatch.chdir(bare)
     code, _, err = run("hunt", "--scenario", "loaded", "a question")
@@ -389,14 +542,14 @@ def test_inside_an_investigation_the_commands_take_its_scenario(tmp_path: Path, 
     write(tmp_path, TWO)
     monkeypatch.chdir(tmp_path)
     run("hunt", "--scenario", "loaded", "the feed got slower")
-    code, _, err = run("analyze", str(trace))
+    code, _, err = run("analyze", str(trace), "--hunt", "1")
     rep = json.loads((tmp_path / ".echolot/out/loaded/report.json").read_text(encoding="utf-8"))
     check("analyze measured the investigation's scenario, and said so",
           code == 0 and rep["scenario"] == "loaded"
           and "[i] scenario loaded, the open investigation's" in err, err[-400:])
     code, out, _ = run("report", "--window")
     check("report reads its report", code == 0 and "Screen.loaded" in out, out[:400])
-    code, _, err = run("analyze", str(trace), "--scenario", "first_frame")
+    code, _, err = run("analyze", str(trace), "--scenario", "first_frame", "--hunt", "1")
     check("--scenario still wins", code == 0
           and (tmp_path / ".echolot/out/first_frame/report.json").is_file()
           and "the open investigation's" not in err, err[-400:])
@@ -412,10 +565,42 @@ def test_collect_inside_an_investigation_records_its_scenario(tmp_path: Path,
                      "runner": {"iterations": 2}})
     monkeypatch.chdir(tmp_path)
     run("hunt", "--scenario", "warm", "warm start got slower")
-    code, _, err = run("collect")
+    code, _, err = run("collect", "--hunt", "1")
     names = sorted(p.name for p in (tmp_path / ".echolot/traces").glob("*.perfetto-trace"))
     check("the investigation's traces", code == 0
           and names == ["warm_iter000.perfetto-trace"], (names, err[-400:]))
+
+
+def test_outside_an_investigation_the_commands_take_the_first(tmp_path: Path, trace: Path,
+                                                              monkeypatch) -> None:
+    """#498: a baseline recorded with a scroll investigation open was recorded
+    and measured as the scroll. Without `--hunt` a run is outside it, and
+    takes the first scenario as any run outside one does."""
+    from echolot import hunt as hunt_mod
+    write(tmp_path, TWO)
+    monkeypatch.chdir(tmp_path)
+    run("hunt", "--scenario", "loaded", "the feed got slower")
+    code, _, err = run("analyze", str(trace))
+    check("the first, and the run said it is outside the investigation", code == 0
+          and (tmp_path / ".echolot/out/first_frame/report.json").is_file()
+          and not (tmp_path / ".echolot/out/loaded").exists()
+          and "[i] scenario first_frame, the first of 2" in err
+          and '[i] outside investigation #1, "the feed got slower"' in err, err[-600:])
+    check("and nothing of it was filed", not (tmp_path / ".echolot/hunts/1/reports").exists()
+          and not hunt_mod.load(tmp_path).get("analyzes"), hunt_mod.load(tmp_path))
+
+    fake = FakeAdb()
+    monkeypatch.setattr(runner, "_run", fake)
+    monkeypatch.delenv("ANDROID_SERIAL", raising=False)
+    write(tmp_path, {"project": {"package": "com.example.app"},
+                     "scenarios": {"cold": {}, "warm": {"runner": {"iterations": 1}}},
+                     "runner": {"iterations": 2}})
+    run("hunt", "--scenario", "warm", "warm start got slower")
+    code, _, err = run("collect")
+    names = sorted(p.name for p in (tmp_path / ".echolot/traces").glob("*.perfetto-trace"))
+    check("collect records the first scenario's traces", code == 0
+          and names == ["cold_iter000.perfetto-trace", "cold_iter001.perfetto-trace"],
+          (names, err[-400:]))
 
 
 def test_a_concluded_investigation_picks_no_scenario(tmp_path: Path, trace: Path,
@@ -576,14 +761,14 @@ def test_one_scenario_keeps_its_thresholds_at_the_top(tmp_path: Path) -> None:
 
 
 def test_a_detector_no_scenario_has_is_refused_wherever_it_is_named() -> None:
-    from echolot.main import plan_detectors
+    from echolot.analyze import plan_detectors
     cfg = config(with_thresholds({}, {"frame_jnk": False}))
     with pytest.raises(ConfigError, match=r"scenarios\.loaded\.detectors: no detector 'frame_jnk'"):
         plan_detectors(cfg)
 
 
 def test_params_source_says_whose_the_thresholds_are() -> None:
-    from echolot.main import plan_detectors
+    from echolot.analyze import plan_detectors
     cfg = config(with_thresholds(
         {"main_thread_block": {"min_slice_ms": 30}, "binder_txn": {"skip_glob": "*x*"}},
         {"binder_txn": {"min_txn_ms": 7}, "io_wait": {"min_io_wait_ms": 25}})).select("loaded")

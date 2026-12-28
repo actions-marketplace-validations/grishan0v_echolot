@@ -22,13 +22,53 @@ one is not. The tool localises a **specific** regression well and searches for
 the unknown badly — without the change you will hunt everything that looks
 expensive and come back with a guess.
 
+**A reference.** A change is two builds: the one on the phone and one from
+before it. When the change is "unknown", or the words describe how it is now
+— "the list stutters", "it is slow" — there is none yet, and one build
+measured gives back where that build spends its time: five blind hunts with
+no earlier build all named the same long-standing cost, a control with no
+change among them. Before recording anything, ask for one, the cheapest
+first:
+
+1. traces of an earlier build on disk: an earlier investigation's rounds
+   (`echolot hunt --list`, `--show <n>`), or a set recorded on a release
+   before;
+2. an earlier build to record: the store build, a release's APK, a commit
+   before the change. Outside `gradle` mode, once the investigation is open:
+   install it (`adb install -r -d <its file>`), `collect --hunt <n>`, then
+   reinstall the build to hunt before its own set. In `gradle` mode the
+   macrobenchmark builds the checkout, so that is the checkout at the
+   earlier commit, the human's to set up;
+3. none.
+
+With one, `--since` names what lies between the two builds and the brief's
+`Reference:` names its traces and build. With none, `Reference: none`, and
+tell the human what the answer will be: what counts as slow for the scenario
+(its `budget_ms` for a launch, the frames the app made late for a scroll),
+how this build stands against it, and where it spends its time — not what
+changed. The same build recorded twice is no reference: it says how far the
+numbers wander, which each report's repeats already say.
+
 **The scenario.** `echolot.yml` may name several journeys under
-`scenarios:`, and `echolot status` lists them, a line each. With one there is
-nothing to choose. With several, match the human's words to one by its name
-and its anchors — "the feed stutters when scrolling" is a scroll, "the app
-opens slowly" is the cold start — and ask, with the scenarios as the options,
-when the words fit none of them or more than one. Carrying on the open
-investigation, its scenario is chosen already: `echolot hunt` names it.
+`scenarios:`, and `echolot status` lists them, a line each. With several,
+match the human's words to one by its name and its anchors — "the feed
+stutters when scrolling" is a scroll, "the app opens slowly" is the cold
+start — and ask, with the scenarios as the options, when they fit more than
+one. With one, the words still have to fit it, by its name, its window and
+its runner: `window: launch` is a start, a `command` runner is whatever its
+script drives.
+
+When the words fit none — a scroll, and the one scenario is a cold start —
+do not hunt them on it. Propose a scenario of its own before anything is
+recorded: `echolot guide setup`, "Adding a scenario". A journey a script
+paces is a `command` runner that drives the screen with
+`adb shell input swipe` (400 ms or more a swipe: a shorter one lands as a tap
+on a loaded phone), `reset_policy: none`, no `start` or `end` so the whole
+recording is the scenario, and `duration_ms` longer than the script; or the
+project's own frame-timing macrobenchmark (`FrameTimingMetric`) in `gradle`
+mode, when `echolot scan` lists one. Carrying on the open investigation, its
+scenario is chosen already — `echolot hunt` names it — and the words are held
+to it the same way: another journey is a new investigation.
 
 **The investigation.** Record what is being chased before you measure or
 record anything for it:
@@ -39,13 +79,20 @@ echolot hunt "cold start was 3s, now 7s" --since "the tab redesign"
 
 That pushes the previous set of traces aside so this hunt cannot inherit them,
 and reports whether the last one left temporary markers in the sources. Every
-round and every report from here on is filed under it — which is what
-`echolot compare` reads from the second round on; with nothing open it has
-nothing to compare.
+`collect` and `analyze` for it from here on carries `--hunt <n>`, the number
+it printed as `opened #<n>`: that files each round and each report under it —
+which is what `echolot compare` reads from the second round on. A run without
+the flag is outside any investigation and files nothing; with nothing filed,
+compare has nothing to compare.
+
+It also closes the investigation that was open, as `abandoned`. If that one
+came to something, ask the human what, and record it first:
+`echolot hunt --done "<what it came to>"`.
 
 With several scenarios, add `--scenario <name>`: the investigation is about
-that one, only its traces move aside, and every `collect`, `analyze` and
-`report` inside it takes that scenario without the flag.
+that one, only its traces move aside, and every `collect --hunt <n>`,
+`analyze --hunt <n>` and `report` inside it takes that scenario without the
+flag.
 
 If `echolot hunt` reported markers left by the previous investigation,
 remove them before recording: `echolot mark --remove` takes out what
@@ -58,8 +105,10 @@ gets a warning at the top of its report, naming the markers the traces hold
 and the code no longer has.
 
 Open nothing when you are carrying on the one already open: the human chose
-to (`echolot hunt --resume` has run), or `echolot hunt` shows an open
-investigation that the human's words continue. When you cannot tell, ask.
+to (`echolot hunt --resume` has run). With an investigation open and the
+human's words naming a question, ask before opening a new one — a new
+investigation with their words first, carry on second — however close the
+words sound to the open question.
 
 The traces it pushes aside go to a directory beside them, named on stderr:
 `previous run set aside: N trace(s) → .echolot/traces/<scenario>-<stamp>/`.
@@ -72,7 +121,7 @@ opened nothing and moved no traces aside. Show that error to the human as it
 is, ask them to fix `echolot.yml`, and stop — record nothing, and do not
 start the loop.
 
-**Traces.** None? `echolot collect -c echolot.yml -n 5`, once the
+**Traces.** None? `echolot collect -c echolot.yml -n 5 --hunt <n>`, once the
 investigation is open. Repeats are not belt-and-braces: a single run cannot
 tell a regression from a spike. With a runner config that is new or just
 changed, make the first run a cheap one where the mode allows it: `-n 1` in
@@ -109,7 +158,8 @@ regression means `--defaults`.
 Run `echolot guide loop` first and follow it: it is your guide to the loop.
 Traces: <each trace file by name, from the directory `echolot hunt` set aside or from .echolot/traces>
 Regressed: <what, against what>, after <the change, or "unknown">
-Investigation #<n> is open: every `analyze` you run is filed under it, and `echolot compare` reads from it.
+Reference: <the earlier build's traces, each file by name, and which build | none>
+Investigation #<n> is open: pass `--hunt <n>` to every `collect` and `analyze`, so `echolot compare` reads what they file.
 Thresholds: <the config's can be trusted | start with `echolot analyze --defaults`>
 Doctor passed at <time>: do not run it again.
 Instrumentation: <what `echolot domains --root .` found | none: start with `echolot mark`, not with reading the app>
@@ -131,23 +181,49 @@ out of the conversation.
 
 Close the investigation first — every time, an interim conclusion or "clean"
 included — and only then answer the human. Left for after the answer, it is
-the step that gets skipped:
+the step that gets skipped.
+
+When the conclusion ends with a verdict file (`.echolot/verdict.json`, which
+`echolot guide loop` has the subagent write), close with that:
+
+```bash
+echolot hunt --done --verdict .echolot/verdict.json
+```
+
+echolot holds every row the verdict cites against the reports this
+investigation filed, and keeps the verdict as it was written. The subagent is
+told to run that same check on its file before it returns, with
+`echolot hunt --verdict <file>` and no `--done`, which records nothing, so a
+refusal here is the exception. If one comes — exit 2, with each entry it could
+not find named on stderr — nothing was recorded and the investigation is still
+open. Send the refusal back to the subagent when your host can continue it,
+since it has the evidence, and run the command again on the corrected file;
+without `--done` it only checks, which is the way to try a correction first.
+When the loop was yours, write the file yourself, in the form
+`echolot guide loop` gives, and check it the same way. With no file at all,
+close with the text, which says so when there was no reference:
 
 ```bash
 echolot hunt --done "TextLayout:initLayout on the main thread, :feature:profile — confidence high"
+echolot hunt --done "no reference: TextLayout:initLayout on the main thread — confidence high that it costs this"
 ```
 
-Left open, a finished hunt stays the open one: every later `analyze` is filed
-under it, and the next visit is asked whether to carry on with work that is
-over.
+Left open, a finished hunt stays the open one: the next visit is asked
+whether to carry on with work that is over, and the next hunt closes it as
+`abandoned`, as if it had come to nothing. `echolot hunt --show <n>` prints a verdict as text, and with `--html`
+writes it as a page for a person.
 
 Then show the conclusion as it is: do not retell it, and do not pad it with
 guesses.
 
-- **Cleanup.** It says whether the temporary markers were removed. If that is
-  unclear, check from the checkout's root:
-  `grep -rn --include='*.kt' --include='*.java' -e AGENTTMP_ -e 'echolot:mark' .` must come back empty.
+- **Cleanup.** It says whether the temporary markers were removed. Closing
+  with a verdict counts them too and warns on stderr when any are left. If it
+  is unclear, check from the checkout's root:
+  `grep -rn --include='*.kt' --include='*.java' --include='*.c' --include='*.cc' --include='*.cpp' --include='*.cxx' --include='*.h' --include='*.hh' --include='*.hpp' --include='*.hxx' -e AGENTTMP_ -e 'echolot:mark' .` must come back empty.
 - **Confidence.** If it is low, say so rather than smoothing it over.
+- **Against.** With no reference, say that the answer is where this build
+  spends its time, against its limit or its late frames, and not shown to be
+  what changed; `hunt --show` and the page read the verdict that way too.
 - **The device.** A finding about the device rather than the code —
   `runnable_starvation` on an emulator or a loaded machine — is worth a run
   on real hardware before anything is fixed. When the main thread's row says

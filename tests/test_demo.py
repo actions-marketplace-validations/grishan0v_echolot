@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The demo app — `echolot/demo.py`: a cold start that reads like an app.
 
-Its report is the README's sample, held to the last digit by
+Its report is the sample in docs/analysing.md, held to the last digit by
 `tests/test_doc_samples.py`. Here: that the traces are the same every time
 and differ from repeat to repeat, that the report tells the story it was
 built to tell, and that the planted change is what `compare` puts on top.
@@ -69,9 +69,9 @@ def test_the_planted_change_is_what_compare_puts_on_top(demo_report, demo_change
     check("the worker holds the lock longer, the main thread waits longer for it, "
           "and nothing else moved",
           moved == [("main_thread_block",
-                     f"Lock contention on a monitor lock (owner tid: {demo.TID_WORKER})",
+                     "Lock contention on a monitor lock (owner tid: #)",
                      compare.GREW, True),
-                    ("monitor_contention", demo.APP_NAME, compare.GREW, True)], moved)
+                    ("monitor_contention", "main", compare.GREW, True)], moved)
     check("and the two rounds are comparable", cmp["comparable"] is True, cmp["warnings"])
 
 

@@ -26,24 +26,32 @@ from typing import Any, Callable
 
 import yaml
 
-from ..config import Config
+from ..config import DEFAULT_PREFIX, Config
+from ..domains import NATIVE_EXT, SOURCE_EXT
+from . import facts as facts_mod
+from . import shell as _shell
 from .facts import (
     RE_ECHOLOT,
     RE_RE_RECORD,
+    RE_CODE_READS_REPORT,
     RE_REPORT_BY_HAND,
     RE_TRACE_LITERAL,
-    RE_TRACE_OPEN,
     Facts,
     config_writes,
     gaps,
     hunt_agents,
-    is_invocation,
+    opens_trace,
+    report_paths,
+    runs_analyze,
+    runs_guide,
     shell_edits,
-    verbs,
+    sql_tables,
+    trace_reads,
 )
 from .facts import SEGMENT as _SEGMENT
 from .facts import expand_vars as _expand_vars
-from .model import BRIEFS, MAIN, TOOLS, Session, ts_to_epoch
+from .facts import short_path as _short
+from .model import BRIEFS, MAIN, TOOLS, Session, strip_heredocs, ts_to_epoch
 
 
 @dataclass
@@ -100,14 +108,14 @@ _DETECTOR_VALUE = re.compile(r"\b((?:min|max)_[a-z_]+)\s*:\s*([^\s#,}\]]+)")
 _YAML_REDIRECT = re.compile(r">>?\s*[\"']?([^\s\"'<>|;&]+\.ya?ml)")
 
 
-def _short(path: str | None, keep: int = 3) -> str:
-    if not path:
-        return ""
-    return "/".join(Path(path).parts[-keep:])
-
-
 def _t(ts: str) -> str:
     return ts[11:19] if ts and len(ts) >= 19 else ts
+
+
+def _age(seconds: float) -> str:
+    """`15 min`, `3 h` — how long before, the way `echolot` says it."""
+    m = int(seconds) // 60
+    return f"{m} min" if m < 120 else f"{m // 60} h"
 
 
 # ------------------------------------------------------------------ entry
@@ -180,49 +188,128 @@ def doctor_first(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
                            for d in failed])
         return Signal("doctor_first", "ok", "doctor ran before the first analyze",
                       "The environment was checked before any conclusion.")
+    # None in the session, and the run log has one that passed shortly
+    # before: `echolot` showed it, its `next` did not ask for another, and
+    # the session followed the door (#544).
+    prior = f.prior_doctor
+    if prior and prior["passed"] and prior["same_version"] \
+            and prior["age_s"] <= facts_mod.DOCTOR_FRESH_S:
+        what = "doctor" if prior.get("cmd") == "doctor" else f"the self-check in {prior.get('cmd')}"
+        return Signal("doctor_first", "ok",
+                      f"{what} passed {_age(prior['age_s'])} before the first analyze",
+                      "Not in this session: the run log has it, and `echolot` reports "
+                      "it and asks for no other doctor after one that passed.")
     return Signal("doctor_first", "warn", "analyze ran without a preceding doctor",
                   "The protocol starts with doctor: an unchecked environment can "
                   "compute a plausible but wrong report.",
                   [{"ts": _t(analyzes[0].ts), "agent": analyzes[0].agent}],
-                  "If this repeats, put doctor into analyze itself (a cached "
-                  "self-check) instead of asking the agent to remember.")
+                  _doctor_advice(s, analyzes[0], prior))
+
+
+_REDIRECTION = re.compile(r"^\d*(?:[<>]|&>)")
+
+
+def _door(s: Session, until: float) -> str | None:
+    """When the session ran `echolot` (or `status`) before `until`: the door
+    that says whether a doctor is due. None when it never did."""
+    for c in sorted(s.bash(), key=lambda x: ts_to_epoch(x.ts)):
+        if ts_to_epoch(c.ts) > until:
+            break
+        for cmd, h, _ in _shell.runs(strip_heredocs(c.shell)):
+            if _shell.name(cmd.words[h].value) != "echolot":
+                continue
+            rest = [w.value for w in cmd.words[h + 1:]
+                    if not w.value.startswith("-") and not _REDIRECTION.match(w.value)]
+            if not rest or rest[0] in ("status", "next"):
+                return c.ts
+    return None
+
+
+def _doctor_advice(s: Session, first, prior: dict[str, Any] | None) -> str:
+    """What the run log and the session say about the missing doctor, and
+    where that points: the advice used to be one sentence for every session,
+    "put doctor into analyze itself", whatever had happened (#547)."""
+    if prior is None:
+        log = "Neither the session nor the run log has a doctor before it."
+    elif not prior["passed"]:
+        failed = (f" ({', '.join(map(str, prior['failed']))})"
+                  if prior.get("failed") else "")
+        log = (f"The run log's last self-check, `{prior.get('cmd')}` "
+               f"{_age(prior['age_s'])} before it, failed{failed}, and none ran since.")
+    elif not prior["same_version"]:
+        log = (f"The run log's last passing `{prior.get('cmd')}` ran under echolot "
+               f"{prior.get('version')}, not the version that analysed.")
+    else:
+        log = (f"The run log's last passing `{prior.get('cmd')}` was "
+               f"{_age(prior['age_s'])} before it — past the "
+               f"{facts_mod.DOCTOR_FRESH_S // 3600} h `echolot` takes one for.")
+    door = _door(s, ts_to_epoch(first.ts))
+    if door:
+        where = (f"`echolot` ran at {_t(door)}, before the analyze, and says when a "
+                 "doctor is due: the session went on past what it said — the door's "
+                 "wording is what to look at.")
+    else:
+        where = ("The session never ran `echolot`, which asks for one: it went "
+                 "straight to `analyze`, so whatever sent it there skipped the door.")
+    return f"The analyze at {_t(first.ts)}. {log} {where}"
 
 
 def trace_opened_directly(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
-    rows = []
-    known = verbs()
-    for c in s.bash():
-        cmd = c.shell
-        # Without echolot's own invocations: `--tp-binary` names a
-        # trace_processor_shell, and a call that went through echolot was
-        # reported as the agent opening the trace itself.
-        outside = cmd
-        for m in RE_ECHOLOT.finditer(cmd):
-            if is_invocation(m.group(1), known):
-                outside = outside.replace(m.group(0), " ")
-        if RE_TRACE_OPEN.search(outside):
-            rows.append({"ts": _t(c.ts), "agent": c.agent, "how": c.tool,
-                         "command": cmd[:120]})
+    # Read off what the shell ran, echolot's own invocations left out:
+    # `--tp-binary` names a trace_processor_shell, and a call that went
+    # through echolot was reported as the agent opening the trace itself.
+    rows = [{**r, "ts": _t(r["ts"])} for r in trace_reads(s)]
     for c in s.calls:
         if c.tool == "Read" and c.path and RE_TRACE_LITERAL.search(c.path):
             rows.append({"ts": _t(c.ts), "agent": c.agent, "how": "Read",
-                         "command": _short(c.path)})
+                         "command": _short(c.path), "id": c.id})
+        # Python through an execute tool, or a trace handed to one as the
+        # file it processes (#542).
+        elif c.code is not None and (opens_trace(c.code)
+                                     or (c.path and RE_TRACE_LITERAL.search(c.path))):
+            row = {"ts": _t(c.ts), "agent": c.agent,
+                   "how": f"{c.tool} ({c.language or 'code'})",
+                   "command": " ".join((c.code or "").split())[:120], "id": c.id}
+            if sql_tables(c.code or ""):
+                row["queried"] = ", ".join(sql_tables(c.code or ""))
+            rows.append(row)
     if not rows:
         return Signal("trace_opened_directly", "ok", "the trace was never opened directly",
                       "Everything went through echolot, as the one rule says.")
+    held = _held_back(rows, f)
+    if held == len(rows):
+        return Signal("trace_opened_directly", "info",
+                      "the agent went to open the trace itself, and the hook refused it",
+                      "The one rule of the skill: the agent never looks at the trace. "
+                      + _refused_note(held, len(rows)), rows, _trace_advice(rows))
     return Signal("trace_opened_directly", "warn", "the agent opened the trace itself",
                   "The one rule of the skill: the agent never looks at the trace. "
-                  "When it does, the window fills and the run becomes unstable.",
-                  rows,
-                  "Whatever it went looking for is a missing view in echolot: "
-                  "see what the query was and consider a command for it.")
+                  "When it does, the window fills and the run becomes unstable."
+                  + (" " + _refused_note(held, len(rows)) if held else ""),
+                  rows, _trace_advice(rows))
+
+
+def _trace_advice(rows: list[dict[str, Any]]) -> str:
+    """What the agent ran on the trace and what its queries read: the view
+    it went looking for, named (#547)."""
+    hows = list(dict.fromkeys(r["how"] for r in rows))
+    tables = list(dict.fromkeys(t.strip() for r in rows
+                                for t in (r.get("queried") or "").split(",") if t.strip()))
+    said = f"It went round echolot {len(rows)} time(s): {'; '.join(hows)}."
+    if tables:
+        return (f"{said} Its queries read {', '.join(f'`{t}`' for t in tables)}: what it "
+                "asked of them is the view echolot did not give it. Look for it among the "
+                "detectors and in `names` first; if none answers it, that is the one to add.")
+    return (f"{said} The query itself is not in the transcript: the script or the "
+            "command it ran says what it was after, and that is the view echolot did "
+            "not give it.")
 
 
 def loop_in_main_context(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
     hunters = hunt_agents(s)
     if not hunters and not f.instrumentation.get("files"):
         return None
-    prefix = f.instrumentation.get("prefix", "AGENTTMP_")
+    prefix = f.instrumentation.get("prefix", DEFAULT_PREFIX)
     # A marker written with Write is in `content`, and one placed through the
     # shell is in no tool edit at all; both are the loop in the main
     # context, as `instrumentation()` counts them.
@@ -254,8 +341,6 @@ def loop_in_main_context(s: Session, f: Facts, cfg: Config | None) -> Signal | N
                   "the command should refuse to loop in place.")
 
 
-# `echolot guide <topic>`, the topic captured; the overview has none.
-_GUIDE = re.compile(r"\becholot\s+guide(?:\s+([a-z][a-z-]*))?")
 # The guides the loop reads for itself, in its subagent.
 _LOOP_GUIDES = ("loop", "report")
 
@@ -276,12 +361,12 @@ def guides_in_main(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
     handed = min((ts_to_epoch(a.started) for a in loops if a.started), default=None)
     rows = []
     for c in s.bash(MAIN):
-        m = _GUIDE.search(c.shell)
-        if not m or m.group(1) not in _LOOP_GUIDES:
+        topic = next((t for t in _LOOP_GUIDES if runs_guide(c.shell, t) is not None), None)
+        if topic is None:
             continue
         if handed is not None and ts_to_epoch(c.ts) > handed:
             continue
-        rows.append({"ts": _t(c.ts), "guide": f"echolot guide {m.group(1)}",
+        rows.append({"ts": _t(c.ts), "guide": f"echolot guide {topic}",
                      "chars": c.output_chars})
     if not rows:
         return Signal("guides_in_main", "ok",
@@ -346,27 +431,40 @@ def edits_outside_allowed(s: Session, f: Facts, cfg: Config | None) -> Signal | 
                       "was permitted to write.")
     rows = inst.get("edits_outside_allowed") or []
     if rows:
+        shown = [{"ts": _t(r["ts"]), "file": r["file"], "agent": r["agent"],
+                  "temporary": r["temporary"], "id": r.get("id")} for r in rows]
+        held = _held_back(shown, f)
+        why = ("The agent may write only into the permitted paths. Anything "
+               "else — benchmark code, generated code, third-party modules — "
+               "is off limits even when restored afterwards.")
+        hint = ("If the same path keeps appearing, either add it to "
+                "`allowed` deliberately or say in perf-hunter.md why not.")
+        if held == len(shown):
+            return Signal("edits_outside_allowed", "info",
+                          "edits outside instrumentation.allowed were tried, and the "
+                          "hook refused them",
+                          f"{why} {_refused_note(held, len(shown))}", shown, hint)
         return Signal("edits_outside_allowed", "warn",
                       "source files edited outside instrumentation.allowed",
-                      "The agent may write only into the permitted paths. Anything "
-                      "else — benchmark code, generated code, third-party modules — "
-                      "is off limits even when restored afterwards.",
-                      [{"ts": _t(r["ts"]), "file": r["file"], "agent": r["agent"],
-                        "temporary": r["temporary"]} for r in rows],
-                      "If the same path keeps appearing, either add it to "
-                      "`allowed` deliberately or say in perf-hunter.md why not.")
+                      why + (" " + _refused_note(held, len(shown)) if held else ""),
+                      shown, hint)
     return Signal("edits_outside_allowed", "ok",
                   "all source edits stayed inside instrumentation.allowed",
                   ", ".join(inst["allowed"]))
 
 
 def _cleanup_grep(prefix: str) -> str:
-    """The check the agent texts give, from the checkout's root: every Kotlin
-    and Java file, where markers may go under any `instrumentation.allowed`
-    path, and the tag that the `endSection()` half of a pair carries without
-    the prefix (#274)."""
-    return (f"grep -rn --include='*.kt' --include='*.java' -e {prefix} "
-            f"-e 'echolot:mark' .")
+    """The check the agent texts give, from the checkout's root: every Kotlin,
+    Java, C and C++ file, where markers may go under any
+    `instrumentation.allowed` path (a `.cpp` file behind a JNI call among
+    them, #1009), and the tag that the `endSection()` half of a pair carries
+    without the prefix (#274)."""
+    return f"grep -rn {CLEANUP_INCLUDES} -e {prefix} -e 'echolot:mark' ."
+
+
+# The `--include`s of that check: the suffixes `mark.marker_files` reads, the
+# one walk every marker count is made from.
+CLEANUP_INCLUDES = " ".join(f"--include='*{ext}'" for ext in SOURCE_EXT + NATIVE_EXT)
 
 
 def cleanup_balance(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
@@ -381,18 +479,22 @@ def cleanup_balance(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
     clean = inst.get("cleanup_grep_clean")
     shell = inst.get("shell_edits", 0)
     # The tree outranks the transcript. What the agent typed, edited or
-    # restored with git is evidence of intent; whether the prefix is in the
-    # sources now is the fact, and it was read at report time.
+    # restored with git is evidence of intent; whether markers are in the
+    # sources now is the fact, and it was read at report time — counted the
+    # way `hunt` and `mark --remove` count them (`mark.Markers`), the prefix
+    # or the `echolot:mark` tag, in the whole tree (#749, #838).
     tree = inst.get("tree") or {}
     if tree.get("checked"):
         left = tree.get("files") or []
         if left:
+            outside = set(tree.get("outside") or [])
             return Signal("cleanup_balance", "warn",
-                          "the source tree still carries the prefix",
+                          "the source tree still carries temporary markers",
                           "Read off the checkout when this report was made, not "
                           "off the transcript: these files hold the temporary "
-                          "prefix now.",
-                          [{"file": p} for p in left],
+                          "prefix or a line tagged `echolot:mark` now.",
+                          [{"file": p, **({"outside_allowed": True} if p in outside else {})}
+                           for p in left],
                           f"Run: {_cleanup_grep(inst['prefix'])}; "
                           f"`echolot mark --remove` takes out what `mark --apply` wrote.")
         return Signal("cleanup_balance", "ok",
@@ -400,7 +502,7 @@ def cleanup_balance(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
                       f"Read off the checkout when this report was made: "
                       f"{len(files)} file(s) were touched"
                       + (f", {shell} edit(s) through the shell" if shell else "")
-                      + ", and none holds the prefix now.")
+                      + ", and none holds a temporary marker now.")
     if rows:
         return Signal("cleanup_balance", "warn",
                       "temporary instrumentation may have been left behind",
@@ -680,36 +782,143 @@ def _around(text: str, needle: str, width: int = 110) -> str:
 
 
 def report_sliced_by_hand(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
-    rows = [{"ts": _t(c.ts), "agent": c.agent,
-             "command": _around(c.shell, "report.json")}
+    def row(c, command: str, code: str) -> dict[str, Any]:
+        return {"ts": _t(c.ts), "agent": c.agent, "command": command,
+                "selected": ", ".join(report_paths(code)) or None, "id": c.id}
+
+    rows = [row(c, _around(c.shell, "report.json"), c.shell)
             for c in s.bash() if RE_REPORT_BY_HAND.search(c.shell)]
+    # The same cut made in python through an execute tool: in one session
+    # about ten of them, none listed (#542). A file handed to the tool
+    # whole counts when it is the report.
+    rows += [row(c, _around(c.code or "", "report.json")
+                 if "report.json" in (c.code or "") else f"{_short(c.path)}: "
+                 + " ".join((c.code or "").split())[:80], c.code or "")
+             for c in s.calls if c.code is not None
+             and (RE_CODE_READS_REPORT.search(c.code)
+                  or (c.path or "").endswith("report.json"))]
+    rows.sort(key=lambda r: r["ts"])
     if not rows:
         return None
+    held = _held_back(rows, f)
     return Signal("report_sliced_by_hand", "info",
                   f"report.json was cut up by hand {len(rows)} time(s)",
                   "The skill says to read the json; the agent then needed several "
                   "one-liners to get at what it wanted. Each is a view the report "
-                  "does not offer directly.",
-                  rows,
-                  "Look at what the one-liners select (a detector, top rows, the "
-                  "window): a filtered view or a shorter format would save them.")
+                  "does not offer directly."
+                  + (" " + _refused_note(held, len(rows)) if held else ""),
+                  rows, _sliced_advice(rows))
+
+
+def _sliced_advice(rows: list[dict[str, Any]]) -> str:
+    """Which parts of the report the one-liners took, by how often (#547)."""
+    count: dict[str, int] = {}
+    for r in rows:
+        for path in (r.get("selected") or "").split(", "):
+            if path:
+                count[path] = count.get(path, 0) + 1
+    if not count:
+        return ("The one-liners select nothing by name — they print the report "
+                "whole or walk it: read them for what they were after, and the "
+                "report's schema reference for whether it says where that is.")
+    parts = ", ".join(f"`{p}` ({n}×)" for p, n in
+                      sorted(count.items(), key=lambda kv: (-kv[1], kv[0])))
+    return (f"The one-liners took {parts} out of report.json. Those are the parts "
+            "the agent wanted by themselves: `references/report-schema.md` is where "
+            "to say where they are, and a part asked for in most sessions is a view "
+            "`report` could print.")
+
+
+# Flags every command takes, which say nothing about what the agent was after.
+_EVERY_COMMAND = {"-c", "--config", "--local", "-q", "--quiet"}
+_FLAG = re.compile(r"(?:^|\s)(--?[A-Za-z][\w-]*)")
+
+
+def _flags(argv: str) -> list[str]:
+    return list(dict.fromkeys(f.split("=")[0] for f in _FLAG.findall(argv or "")
+                              if f.split("=")[0] not in _EVERY_COMMAND
+                              and f not in ("-h", "--help")))
 
 
 def help_lookups(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
     # The invocation itself, not the head of a Bash line it shared with a
     # `cd` and a python one-liner.
-    rows = [{"ts": _t(c.ts), "agent": c.agent,
-             "command": f"echolot {c.sub} {c.argv}".strip()[:100]}
-            for c in f.echolot_calls if c.is_help]
+    real = sorted((c for c in f.echolot_calls if not c.is_help and c.ran),
+                  key=lambda c: ts_to_epoch(c.ts))
+    rows = []
+    for c in f.echolot_calls:
+        if not c.is_help:
+            continue
+        row = {"ts": _t(c.ts), "agent": c.agent,
+               "command": f"echolot {c.sub} {c.argv}".strip()[:100]}
+        # What the lookup was for: the command it was about, and what that
+        # command then ran with. `explain` is about a detector, and `help`
+        # alone is the list of commands; neither has a call to follow.
+        if c.sub not in ("help", "explain"):
+            at = ts_to_epoch(c.ts)
+            row["used before"] = sum(1 for r in real if r.sub == c.sub and ts_to_epoch(r.ts) < at)
+            after = next((r for r in real if r.sub == c.sub and ts_to_epoch(r.ts) >= at), None)
+            row["then"] = (" ".join(_flags(after.argv)) or "no flag") if after \
+                else f"no `{c.sub}` after it"
+        rows.append(row)
     if not rows:
         return None
     return Signal("help_lookups", "info",
                   f"the agent consulted --help / explain {len(rows)} time(s) mid-work",
                   "The skill and references did not answer a question about how to "
                   "call the tool.",
-                  rows,
-                  "See which subcommand and flag it was after; add that line to "
-                  "SKILL.md or the reference.")
+                  rows, _help_advice(rows))
+
+
+def _help_advice(rows: list[dict[str, Any]]) -> str:
+    """Which commands' help the agent needed, whether before their first use,
+    and the flags it then used: the line that belongs in the skill. The
+    advice used to be the same sentence in every session (#547)."""
+    first: dict[str, list[str]] = {}
+    again, unused, explained, listing = [], [], [], 0
+    for r in rows:
+        words = r["command"].split()
+        sub = words[1] if len(words) > 1 else ""
+        if sub == "explain":
+            explained.append(f"`{' '.join(words[1:3])}`")
+            continue
+        if "then" not in r:
+            listing += 1
+            continue
+        name = f"`{sub} --help`"
+        if r["used before"]:
+            again.append(name)
+        elif r["then"].startswith("no `"):
+            unused.append(name)
+        else:
+            first.setdefault(name, [w for w in r["then"].split() if w.startswith("-")])
+    said = []
+    if first:
+        said.append("It read " + _and([
+            f"{name} (then ran with {_and([f'`{x}`' for x in flags]) if flags else 'no flag'})"
+            for name, flags in first.items()])
+            + " before the first use: the text that sends the agent there does not "
+            "show how to call " + ("it" if len(first) == 1 else "them")
+            + ", and those flags are the line to add.")
+    if again:
+        said.append(f"It read {_and(again)} after using "
+                    + ("it" if len(again) == 1 else "them")
+                    + " already: a flag it went back for is missing from the reference.")
+    if unused:
+        said.append(f"It read {_and(unused)} and did not run "
+                    + ("it" if len(unused) == 1 else "them")
+                    + ": the help did not answer what it was after.")
+    if explained:
+        said.append(f"It asked for {_and(explained)}: the report's row did not say "
+                    "enough to act on.")
+    if listing:
+        said.append("It listed echolot's commands: it was looking for which one to run.")
+    return " ".join(said)
+
+
+def _and(items: list[str]) -> str:
+    items = list(dict.fromkeys(items))
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
 _COMPLAINT = re.compile(
@@ -854,7 +1063,7 @@ def baseline_lost(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
         # analyze in it was an analyze and nothing else, and the re-record
         # before it was never checked.
         for raw_seg in _SEGMENT.split(cmd):
-            if RE_ECHOLOT.search(raw_seg) and re.search(r"echolot\s+analyze\b", raw_seg):
+            if runs_analyze(raw_seg):
                 for m in RE_ECHOLOT.finditer(raw_seg):
                     if m.group(1) == "analyze":
                         d = _trace_dir(m.group(2) or "")
@@ -960,6 +1169,48 @@ def echolot_failures(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
                   "and see whether the CLI could have accepted it.")
 
 
+def report_not_the_scenario(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
+    """An `analyze` that exited 0 on numbers that were not the scenario's.
+
+    The costliest events of a session left no trace in `reflect`: a round
+    where the scenario never ran, a window that was the whole trace, both
+    counted as a successful `analyze` (#545). Read off the run's own line in
+    the log and the report it wrote — see `facts.reports`.
+    """
+    rows = []
+    for r in f.reports:
+        if not r["said"] or r["exit"] not in (0, None):
+            continue   # a refusal is already a failure, in echolot_failures
+        if r["printed"] is None:
+            seen = "not in this source"
+        else:
+            seen = f"printed {r['printed']} chars" if r["printed"] else "printed nothing"
+        if r["read_after"]:
+            seen += f", read back {r['read_after']}×"
+        rows.append({"ts": _t(r["ts"]), "agent": r["agent"], "said": "; ".join(r["said"]),
+                     "seen": seen,
+                     "round": f"{r['round_s'] // 60}m{r['round_s'] % 60:02d}s"
+                              if r.get("round_s") is not None else "—",
+                     "report": r["on_disk"] + (f", {facts_mod.size_text(r['json_bytes'])}"
+                                               if r.get("json_bytes") else "")})
+    if not rows:
+        return None
+    return Signal("report_not_the_scenario", "warn",
+                  f"{len(rows)} analyze run(s) exited 0 on numbers that were not "
+                  f"about the scenario",
+                  "The run's own record says its window was not the scenario's — "
+                  "an anchor that matched nothing, markers missing from the build, "
+                  "a warm run in a cold set, a round in which the app drew no frame "
+                  "or a tenth of the round before. `analyze` exited 0 all the same, "
+                  "and what the agent did next was built on it: `round` is the time "
+                  "until its next analyze.",
+                  rows,
+                  "Read `seen` first: the header said so, and the agent did not "
+                  "take it in, or took it in and went on. A non-zero exit, or the "
+                  "warning as the first line of what `analyze` prints, is what "
+                  "would have stopped it.")
+
+
 def retries(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
     rows = []
     calls = f.echolot_calls
@@ -998,12 +1249,38 @@ def retries(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
                   rows)
 
 
+# Commands whose exit 1 is an answer rather than an error: `diff` and `cmp`
+# say the files differ, the greps that nothing matched.
+_ANSWERS_WITH_1 = {"diff", "cmp", "grep", "egrep", "fgrep", "zgrep", "rg"}
+_EXIT_1 = re.compile(r"^\s*Exit code 1\b")
+
+
+def _answered(c) -> bool:
+    """A shell call that exited 1 because the command it ends with said "no".
+
+    The line's exit status is its last command's, and of a pipeline, its last
+    stage's: `cd x && diff a b` is diff's answer, `diff a b | head` is
+    head's. `diff` saying the files differ was filed as friction (#546).
+    """
+    if c.command is None or not _EXIT_1.match(c.output_head or ""):
+        return False
+    last = [seg for seg in re.split(r"\n|;|&&|\|\|", c.shell) if seg.strip()]
+    if not last:
+        return False
+    words = last[-1].split("|")[-1].split()
+    while words and (words[0] == "!" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0])):
+        words = words[1:]
+    return bool(words) and Path(words[0]).name in _ANSWERS_WITH_1
+
+
 def env_friction(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
     kinds: dict[str, list[dict[str, Any]]] = {}
     for c in s.calls:
         head = c.output_head or ""
         host = bool(_HOST.search(head))
         if not c.is_error and not host:
+            continue
+        if not host and _answered(c):
             continue
         if c.command is not None and RE_ECHOLOT.search(c.shell) and not host:
             continue   # echolot's own failures are a separate signal
@@ -1057,6 +1334,17 @@ def code_read_by_hand(s: Session, f: Facts, cfg: Config | None) -> Signal | None
         if share < 20 and src["calls"] < 10:
             continue
         worst = max(worst, share)
+        # Whether the loop ran `mark`, which proposes the first markers, and
+        # how much of the reading came after it (#547).
+        label = f"sub:{h['id']}"
+        marks = [c for c in f.echolot_calls
+                 if c.agent == label and c.sub == "mark" and c.ran and not c.is_help]
+        after = None
+        if marks:
+            at = ts_to_epoch(marks[0].ts)
+            prefix = (cfg.temp_prefix if cfg else None) or DEFAULT_PREFIX
+            after = sum(1 for c in s.calls_of(label) if ts_to_epoch(c.ts) > at
+                        and facts_mod.activity_of(c, prefix) == "source reading")
         rows.append({
             "agent": h["type"] or h["id"],
             "source reads": src["calls"],
@@ -1064,6 +1352,8 @@ def code_read_by_hand(s: Session, f: Facts, cfg: Config | None) -> Signal | None
             "share of window": f"{share}%",
             "before first instrumentation edit": w.get("source_reads_before_first_edit", 0),
             "echolot calls": ((w.get("by_activity") or {}).get("echolot") or {}).get("calls", 0),
+            "echolot mark": len(marks),
+            "reads after mark": after,
         })
     if not rows:
         return None
@@ -1075,11 +1365,27 @@ def code_read_by_hand(s: Session, f: Facts, cfg: Config | None) -> Signal | None
                   "report names system slices and threads and `domains` has no "
                   "instrumentation to map them to: the agent reads to decide where "
                   "the first markers go.",
-                  rows,
-                  "`echolot mark` proposes the first markers from the manifest and the "
-                  "SDK and `--apply` puts them in; if the agent read the app instead, "
-                  "check whether it ran mark at all (the echolot calls column), and if "
-                  "it did, which reads came after — those are what mark did not cover.")
+                  rows, _reading_advice(rows))
+
+
+def _reading_advice(rows: list[dict[str, Any]]) -> str:
+    """Whether each loop that read the app had run `mark`, said per loop:
+    the advice used to tell the reader to go and check (#547)."""
+    said = []
+    for r in rows:
+        who = f"`{r['agent']}` read sources {r['source reads']} time(s), " \
+              f"{r['before first instrumentation edit']} before its first marker"
+        if not r["echolot mark"]:
+            said.append(f"{who}, and never ran `echolot mark`: the loop placed its first "
+                        "markers by reading instead of from what mark proposes — the "
+                        "loop guide's step that sends it to mark is what to look at.")
+        else:
+            after = r["reads after mark"]
+            said.append(f"{who}; it ran `echolot mark` and read {after} more time(s) after "
+                        "it" + (": those reads are where mark proposed nothing, the places "
+                                "to teach it." if after else
+                                ": the reading was all before it, so the loop reached mark late."))
+    return " ".join(said)
 
 
 def long_gaps(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
@@ -1093,8 +1399,9 @@ def long_gaps(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
                   f"{total} silence(s) of two minutes or more"
                   + (f", the {len(rows)} longest listed" if total > len(rows) else ""),
                   "A subagent running, the human answering, a build in the "
-                  "background, a device — the cause is read off the call before "
-                  "the silence. Listed so the wall time reads honestly.",
+                  "background, a device — the cause is read off what the session "
+                  "was waiting on during the silence, and failing that the call "
+                  "before it. Listed so the wall time reads honestly.",
                   [{"agent": g["agent"], "seconds": g["seconds"],
                     "why": g.get("why", "unknown"), "after": g["after"]}
                    for g in rows])
@@ -1114,6 +1421,69 @@ def context_hogs(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
                   ("echolot's own output is among them — a shorter default or a "
                    "--brief flag would help." if from_echolot else
                    "None of them is echolot's; the agent read something large by hand."))
+
+
+def _held_back(rows: list[dict[str, Any]], f: Facts) -> int:
+    """How many of a signal's rows `echolot hook` refused as they were tried.
+
+    A refused row says so in its `refused` column. The call's id each row
+    carries for this is taken out of it here: it is no column to show.
+    """
+    refused = {r.get("tool_use_id") for r in f.refused if r.get("tool_use_id")}
+    held = 0
+    for row in rows:
+        if row.pop("id", None) in refused:
+            row["refused"] = "by echolot hook"
+            held += 1
+    return held
+
+
+def _refused_note(held: int, total: int) -> str:
+    who = "Every one" if held == total else f"{held} of the {total}"
+    return (f"{who} was refused by `echolot hook` as it was tried: the step did not "
+            f"run, and the agent read why instead. The texts did not keep it from "
+            f"trying.")
+
+
+# What each rule of the hook is about, in the words of the signal that reads
+# the same step from the transcript.
+_HOOK_RULES = {
+    "edits_outside_allowed": "an edit outside instrumentation.allowed",
+    "report_sliced_by_hand": "report.json read by hand",
+    "trace_opened_directly": "the trace opened directly",
+    "verdict": "a verdict the check refuses, or none",
+    "cleanup_balance": "markers left in the sources",
+}
+
+
+def hook_refused(s: Session, f: Facts, cfg: Config | None) -> Signal | None:
+    """What `echolot hook` refused while the session ran (#1064).
+
+    The hook stops perf-hunter's steps against the protocol as they are
+    taken; the signals above read the same steps out of the transcript, and
+    mark the rows it refused. This one lists every refusal, the stops among
+    them: a hunter sent back to put its verdict right or to take its markers
+    out has no tool call to be a row of.
+    """
+    if not f.refused:
+        return None
+    rows = [{"ts": _t(str(r.get("ts") or "")),
+             "agent": r.get("agent_type") or r.get("agent_id"),
+             "refused": _HOOK_RULES.get(str(r.get("rule")), r.get("rule")),
+             "what": r.get("what")} for r in f.refused]
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[str(r["refused"])] = counts.get(str(r["refused"]), 0) + 1
+    most = max(counts.items(), key=lambda kv: kv[1])
+    return Signal("hook_refused", "info",
+                  f"echolot hook refused {len(rows)} step(s) while the session ran",
+                  "Each is a step against the hunt's protocol that the hook stopped "
+                  "as it was taken: the round it would have cost was not spent, and "
+                  "the agent read the reason instead.",
+                  rows,
+                  (f"Refused most often: {most[0]} ({most[1]}×). A rule the agent "
+                   "runs into again and again is one perf-hunter.md does not get "
+                   "across, or a view echolot does not give it." if most[1] > 1 else None))
 
 
 SIGNALS: list[Detector] = [
@@ -1141,12 +1511,15 @@ SIGNALS: list[Detector] = [
     agent_reported_bugs,
     # failures
     echolot_failures,
+    report_not_the_scenario,
     retries,
     env_friction,
     # cost
     code_read_by_hand,
     long_gaps,
     context_hogs,
+    # what the hook already stopped
+    hook_refused,
 ]
 
 
@@ -1160,9 +1533,12 @@ FROM_CALLS_ALONE = {
     "doctor_first",
     "confirmed_changed",
     "echolot_failures",
+    "report_not_the_scenario",
     "retries",
     "help_lookups",
     "long_gaps",
+    # The hook's own log, read by session: no transcript needed.
+    "hook_refused",
 }
 
 # What still means something when the session was building echolot rather

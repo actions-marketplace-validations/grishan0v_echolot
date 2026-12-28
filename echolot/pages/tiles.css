@@ -1,0 +1,136 @@
+/* What the pages of measurements share: the report, the agent's answer and
+   the comparison. A heading of a section on the ground, the checks beside the
+   tile that sums them up, the fold at the foot of a tile, rows of a tile that
+   open, a tile that is one fold, and Markdown as it is written. */
+
+/* the head a page opens with, as the start page's: the conclusion with its number, the line of its numbers under it,
+   and the one primary action at its right; 32 from the head to the cards under it. Under 700 px the action takes the
+   line's width under the words. */
+.pg-head { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s4) var(--s6); padding: var(--s2) 0 0; margin-bottom: var(--s6); }
+.pg-tt { flex: 1 1 360px; min-width: 0; }
+.pg-h { font-size: var(--t-2xl); line-height: 1.15; font-weight: 400; letter-spacing: -.01em; text-wrap: balance; overflow-wrap: anywhere; }
+.pg-sub { margin-top: var(--s1); color: var(--ink2); font-size: var(--t-md); overflow-wrap: anywhere; }
+.pg-act { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); max-width: 100%; }
+.pg-act :is(a, button).btn { min-height: var(--h-l); }
+@media (max-width: 699px) {
+  .pg-h { font-size: var(--t-xl); }
+  .pg-act, .pg-act form, .pg-act :is(a, button).btn { width: 100%; }
+}
+
+/* a group of cards named on the ground: a meta line, not a heading's size */
+.grp-k { margin: 0 0 var(--s2); color: var(--ink2); font-size: var(--t-xs); font-weight: 500; line-height: 1.35; }
+
+/* a section's heading, on the ground above its tiles */
+.sec-h { display: grid; gap: var(--s1); margin: 28px 0 14px; }
+
+/* the checks: a column that sums them up beside a grid of tiles; a tile
+   that is opened takes the grid's whole width. Which tiles span the grid is
+   the page's (`kit.spans`), so that no half of a row stays empty. The two
+   end level where they nearly do: where their own ends are at most 64 px
+   apart, `base.js` sets `level` and the shorter one's cards grow to the
+   other's end. Further apart, and with script off, each keeps its own
+   height: a card stretched by hundreds of pixels is mostly empty. */
+.checks { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s5); align-items: start; }
+.checks.level { align-items: stretch; }
+.c-side { display: grid; gap: var(--s5); }
+.grid { grid-column: 2 / 4; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s5); }
+.grid > .wide, .grid > .none, .grid > .tile:has(> details.more[open]) { grid-column: 1 / -1; }
+/* a wide tile fills its row: `.wide`'s auto margins would shrink it to its words, which a row of names alone is short of */
+.grid > .wide { margin-inline: 0; }
+.none { color: var(--ink2); }
+
+/* counts that lead to what they count */
+.legend { display: grid; gap: 2px; }
+.legend .lgd { position: relative; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 7px 10px; margin: 0 -10px;
+  border-radius: var(--r-m); text-decoration: none; font-size: var(--t-sm); }
+.legend a.lgd:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.legend b { font-weight: 500; }
+.legend .zero { color: var(--ink2); }
+.legend .zero b { font-weight: 400; }
+@media (pointer: coarse) { .legend a.lgd { min-height: 44px; } }
+
+/* a check's tile: its sentence */
+.chk-h, .chk .t-head { align-items: flex-start; }
+.chk .t-title { padding-top: 7px; }
+.c-said { font-size: var(--t-sm); line-height: 1.5; text-wrap: pretty; }
+
+/* the fold at the foot of a tile: a chip, then Details */
+details.more { margin-top: auto; }
+details.more > summary { list-style: none; display: flex; align-items: center; gap: 10px; min-height: 40px; margin: -4px -8px -6px; padding: var(--s1) var(--s2);
+  border-radius: var(--r-m); cursor: pointer; }
+details.more > summary::-webkit-details-marker { display: none; }
+details.more > summary:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.more-w { margin-left: auto; display: inline-flex; align-items: center; gap: var(--s1); font-size: var(--t-sm); font-weight: 500; color: var(--ink2); }
+.more-w .i { width: 18px; height: 18px; }
+details[open] > summary .more-w .i { transform: rotate(180deg); }
+.more-w .l, details[open] > summary .more-w .o { display: none; }
+details[open] > summary .more-w .l { display: inline; }
+.more-b { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: var(--s5) var(--s6); padding-top: 18px; }
+.more-b > * { min-width: 0; }
+.more-txt { display: grid; gap: 14px; align-content: start; }
+.more-k { margin: 0 0 var(--s1); font-size: var(--t-sm); font-weight: 500; color: var(--ink2); }
+/* a card's Details, at its foot under what it shows: a column of short lines, a rule under its heading */
+.tile > details.tg.foot { margin-top: auto; }
+.tile details.tg.foot > .tg-b { padding-bottom: 0; gap: var(--s2); }
+.tile details.tg.foot .more-k { margin: var(--s2) 0 0; }
+/* a row of the checks that are fine, or did not run, is its name; what it said opens under it */
+.grp-b > .grp-s { color: var(--ink); }
+.more-m { display: grid; gap: 10px; align-content: start; }
+.more-m > p { font-size: var(--t-xs); }
+@media (pointer: coarse) { details.more > summary { min-height: 44px; } }
+
+/* rows of a tile that open */
+.grp-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s1) var(--s5); }
+/* a group of one row, and a group in a column of the grid, list their rows in one column */
+.grp-list:has(> :only-child), .grid > .grp:not(.wide) .grp-list { grid-template-columns: minmax(0, 1fr); }
+.grp-r > summary { position: relative; list-style: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--s3); align-items: start; padding: 10px;
+  margin: 0 -10px; border-radius: var(--r-m); cursor: pointer; }
+.grp-r > summary::-webkit-details-marker { display: none; }
+.grp-r > summary:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.grp-r .ic { width: 32px; height: 32px; border-radius: var(--r-m); }
+.grp-r .ic svg { width: 18px; height: 18px; }
+.grp-t { display: grid; gap: var(--s1); justify-items: start; padding-top: 5px; }
+.grp-n { font-weight: 500; font-size: var(--t-sm); line-height: 1.35; }
+.grp-s { font-size: var(--t-sm); color: var(--ink2); }
+.grp-r > summary > .i { width: 18px; height: 18px; color: var(--ink2); margin-top: 7px; }
+.grp-r[open] > summary > .i { transform: rotate(180deg); }
+.grp-b { padding: 2px 0 var(--s3) 44px; display: grid; gap: 10px; font-size: var(--t-sm); }
+
+/* a tile that is one fold, closed until it is opened; the ones a page ends with */
+.folds { gap: var(--s5); margin-top: var(--s3); }
+.tech > details > summary { list-style: none; display: flex; align-items: center; gap: var(--s3); cursor: pointer; border-radius: var(--r-m); margin: -8px; padding: var(--s2); }
+.tech > details > summary::-webkit-details-marker { display: none; }
+.tech > details > summary:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.tech > details > summary > div { flex: 1; min-width: 0; }
+.tech > details > summary > .i { color: var(--ink2); }
+.tech > details[open] > summary > .i { transform: rotate(180deg); }
+.tech-b { display: grid; gap: 28px; padding-top: 22px; }
+.tech-b > * { min-width: 0; }
+
+/* Markdown, as it is written */
+.md { display: grid; gap: var(--s3); font-size: var(--t-sm); line-height: 1.5; }
+.md > * { min-width: 0; }
+.md > p { max-width: 90ch; overflow-wrap: anywhere; }
+.md > .h3 { padding-top: var(--s3); }
+.md > .md-h { font-size: var(--t-md); font-weight: 500; padding-top: var(--s4); overflow-wrap: anywhere; }
+.md > .md-h + p { margin-top: calc(-1 * var(--s2)); }
+.md .callout { font-size: var(--t-sm); }
+.md .callout p { overflow-wrap: anywhere; }
+.md .tbl td { overflow-wrap: anywhere; min-width: 4.5rem; }
+.md .tbl td:first-child { min-width: 11rem; }
+.md .tbl td.long { min-width: 18rem; }
+
+/* the widths */
+@media (max-width: 1099px) {
+  .checks { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .c-side { grid-column: 1 / -1; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .grid { grid-column: 1 / -1; }
+}
+@media (max-width: 760px) {
+  .more-b, .grp-list { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 699px) {
+  .checks, .grid, .c-side { grid-template-columns: minmax(0, 1fr); }
+  .sec-h { margin-top: var(--s5); }
+  .chk .t-title { padding-top: 10px; font-size: var(--t-md); }
+}

@@ -4,12 +4,33 @@
 --       it needed doing: the same named work entered from two different
 --       callers, costing about the same both times, is work somebody did
 --       twice.
--- @param: min_total_ms = 40
--- @param: max_callers = 3
--- @param: max_spread = 1.5
--- @param: marker_prefix = AGENTTMP_
+-- @param: min_total_ms = 40 ms — the time a name's occurrences on one thread
+--       have to add up to for it to be a row
+-- @param: max_callers = 3 callers — the most different callers it may be
+--       entered from; more is a shared helper. Two at least, always
+-- @param: max_spread = 1.5 × — the longest occurrence over the shortest at
+--       most: identical work costs about the same. Past it, a row of a
+--       marker this hunt planted is a near miss
+-- @param: marker_prefix = AGENTTMP_ — the prefix of the temporary markers:
+--       the only names a near miss is reported for
+-- @fires: total_ms >= {{min_total_ms}}
+-- @shape: max_callers, max_spread
 -- @calibrate: min_total_ms = top5(total_ms) * 1.5
 -- @identity: location, detail
+-- @calls: count
+-- @column: location — the slice name
+-- @column: count — its occurrences on that thread, an occurrence inside one
+--       of its own name not counted
+-- @column: total_ms — their time, summed
+-- @column: max_ms — the longest one
+-- @column: detail — how many callers it was entered from and which, and on
+--       which thread; a `near miss` says the occurrences are too unlike to be
+--       one work, as a marker around a loop is
+-- @plain_title: The same work done twice
+-- @plain_why: When the same piece of work runs from two different places and
+--       costs about the same each time, one of them may be doing it again for
+--       nothing.
+-- @plain_clean: Among the work that has a name, nothing ran twice.
 --
 -- ## Why the set needed one of these
 --
@@ -94,8 +115,8 @@
 --
 -- ## This detector works what the others left
 --
--- Three of the thirteen detectors know the names of what they are looking for
--- and say so in a `*name_glob*` param. This one knows no name in advance: it
+-- The detectors that know the names of what they are looking for say so in a
+-- `*name_glob*` param. This one knows no name in advance: it
 -- asks a question about shape, so it has to look at every name there is —
 -- which means it also looks at names that belong to somebody else. Twice that
 -- produced a row already in the report under its own heading.
@@ -137,6 +158,25 @@
 -- recompose` or a Skia flush. For the near miss the prefix keeps those out;
 -- for a finding they would have to cost the same from two callers, which is a
 -- higher bar than it sounds.
+--
+-- ## The runtime's own threads
+--
+-- The masks divide names, and some of the runtime's names belong to no
+-- detector at all. ART's JIT came back on a fourteen-second journey of a
+-- release build:
+--
+--     Compiling OSR                                          2 × 22.5 ms
+--       under  JIT compiling void ….HomeScreen.render() (kind=Osr) …
+--       under  JIT compiling void ….FeedList.bind() (kind=Osr) …
+--
+-- One name, two callers, the same price — and two methods compiled on-stack,
+-- each once, on `Jit thread pool`. Another family in a list would have been
+-- the list again, one release of the runtime behind. The JIT's names change;
+-- its thread does not, and it never runs the app's code. So the rule is the
+-- thread: `_runtime_thread` (window.sql) names ART's threads that run none of
+-- it, the collector's and the profile saver's among them, and nothing on them
+-- is the app's work done twice. The app's own workers stay in — the fixture
+-- keeps a duplicate on one, and one on the main thread, beside the JIT's.
 --
 -- ## The near miss, and why it only ever speaks about your own markers
 --
@@ -207,6 +247,21 @@ WITH shallowest AS (
     FROM _slice_win
     GROUP BY name, utid
 ),
+-- The names under the fold every detector groups by (#831): a caller that
+-- is another frame or another worker each time is one caller.
+folded AS (
+    SELECT s.slice_id, s.name AS raw_name, s.dur, s.thread_name AS raw_thread,
+           COALESCE(fn.family, s.name)                             AS name,
+           COALESCE(ft.family, s.thread_name)                      AS thread_name,
+           p.name                                                  AS raw_parent,
+           COALESCE(fp.family, p.name)                             AS parent
+    FROM _slice_win s
+    JOIN slice raw    ON raw.id = s.slice_id
+    LEFT JOIN slice p ON p.id = raw.parent_id
+    LEFT JOIN _name_family fn ON fn.name = s.name
+    LEFT JOIN _name_family ft ON ft.name = s.thread_name
+    LEFT JOIN _name_family fp ON fp.name = p.name
+),
 nested AS (
     SELECT s.slice_id
     FROM _slice_win s
@@ -227,12 +282,12 @@ SELECT
     -- the columns, where merging repeats knows what to do with it.
     CASE WHEN (MAX(MAX(s.dur, 0)) * 1.0) / MIN(MAX(s.dur, 0))
               <= {{max_spread}}
-    THEN 'entered from ' || COUNT(DISTINCT COALESCE(p.name, '(top level)'))
-        || ': ' || GROUP_CONCAT(DISTINCT COALESCE(p.name, '(top level)'))
+    THEN 'entered from ' || COUNT(DISTINCT COALESCE(s.parent, '(top level)'))
+        || ': ' || GROUP_CONCAT(DISTINCT COALESCE(s.parent, '(top level)'))
         || ' — on ' || s.thread_name
     ELSE 'near miss: entered from '
-        || COUNT(DISTINCT COALESCE(p.name, '(top level)'))
-        || ': ' || GROUP_CONCAT(DISTINCT COALESCE(p.name, '(top level)'))
+        || COUNT(DISTINCT COALESCE(s.parent, '(top level)'))
+        || ': ' || GROUP_CONCAT(DISTINCT COALESCE(s.parent, '(top level)'))
         || ' — on ' || s.thread_name
         || '; occurrences too unlike to be one work. A marker inside a loop '
         || 'reads like this — wrap the unit instead.'
@@ -240,20 +295,20 @@ SELECT
 -- `_slice_win` carries no parent, and the parent is what makes this a claim
 -- about work rather than about a name: the same helper called from two places
 -- is the finding, and the same helper called twice from one place is a loop.
-FROM _slice_win s
-JOIN slice raw    ON raw.id = s.slice_id
-LEFT JOIN slice p ON p.id = raw.parent_id
+FROM folded s
 -- The leftovers, and only the leftovers — see "This detector works what the
 -- others left". Applied to the slice and to its caller alike: a name that
 -- belongs to another detector is no more a place work is called from than it
 -- is work.
-WHERE s.name NOT IN (SELECT name FROM _claimed_name)
-  AND COALESCE(p.name, '') NOT IN (SELECT name FROM _claimed_name)
+WHERE s.raw_name NOT IN (SELECT name FROM _claimed_name)
+  AND COALESCE(s.raw_parent, '') NOT IN (SELECT name FROM _claimed_name)
   AND s.slice_id NOT IN (SELECT slice_id FROM nested)
+  -- The app's work, and a runtime thread never runs any — see "The
+  -- runtime's own threads".
+  AND s.raw_thread NOT IN (SELECT name FROM _runtime_thread)
 GROUP BY s.name, s.thread_name
-HAVING COUNT(DISTINCT COALESCE(p.name, '(top level)')) >= 2
-   AND COUNT(DISTINCT COALESCE(p.name, '(top level)')) <= {{max_callers}}
-   AND SUM(MAX(s.dur, 0)) >= {{min_total_ms}} * 1000000
+HAVING COUNT(DISTINCT COALESCE(s.parent, '(top level)')) >= 2
+   AND COUNT(DISTINCT COALESCE(s.parent, '(top level)')) <= {{max_callers}}
    -- An instant slice (dur = 0) has no cost to compare; dividing by it would
    -- be a ratio about nothing. An open slice already runs to the window's end
    -- in `_slice_win`.
@@ -263,9 +318,8 @@ HAVING COUNT(DISTINCT COALESCE(p.name, '(top level)')) >= 2
    -- there, and every prefix anyone uses ends in one.
    AND ((MAX(MAX(s.dur, 0)) * 1.0) / MIN(MAX(s.dur, 0)) <= {{max_spread}}
         OR (SUBSTR(s.name, 1, LENGTH('{{marker_prefix}}')) = '{{marker_prefix}}'
-            AND COUNT(DISTINCT COALESCE(p.name, '(top level)')) = 2))
-ORDER BY total_ms DESC
-LIMIT 20;
+            AND COUNT(DISTINCT COALESCE(s.parent, '(top level)')) = 2))
+ORDER BY total_ms DESC;
 
 -- @intervals
 --
@@ -274,9 +328,11 @@ LIMIT 20;
 -- the end of the row's `detail`, or what comes before the near miss's `;`.
 
 WITH ours AS (
-    SELECT s.ts, s.dur, r.detail, '— on ' || s.thread_name AS tail
+    SELECT s.ts, s.dur, r.detail, '— on ' || COALESCE(ft.family, s.thread_name) AS tail
     FROM _slice_win s
-    JOIN _rows r ON r.location = s.name
+    LEFT JOIN _name_family fn ON fn.name = s.name
+    LEFT JOIN _name_family ft ON ft.name = s.thread_name
+    JOIN _rows r ON r.location = COALESCE(fn.family, s.name)
     WHERE s.is_main_thread = 1
 )
 SELECT ts, dur

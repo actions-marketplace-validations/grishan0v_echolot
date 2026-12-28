@@ -13,19 +13,14 @@
 # be mistaken for one that changes a run.
 
 # --- read by the code ------------------------------------------------------
-# Three keys in this part are the exception, read by no command:
-# project.source_root, scenario.budget_ms, and instrumentation.cleanup — the
-# hunt takes its markers out whatever that one says.
+# One key in this part is the exception, read by no command:
+# instrumentation.cleanup — the hunt takes its markers out whatever it says.
 project:
   package: com.example.app
   # A GLOB over process.name. If the app lives in several processes
   # (:pushservice and friends), narrow this down — otherwise the largest one
   # by slice count is taken and the choice is only reported, not decided.
   process: com.example.app
-  # Read by no command, and kept as a note for a reader: placing a row, the
-  # leftover check and `mark --remove` walk the whole checkout, since markers
-  # may go into every path in instrumentation.allowed.
-  source_root: app/src/main/kotlin
   # The R8 or ProGuard mapping.txt of the build that was recorded, for a
   # minified build: analyze names its sampled frames and its lock slices back
   # with it, and anr the frames of an ANR record. It needs project.package,
@@ -33,6 +28,13 @@ project:
   # when the variant to measure is minified; a file the build has not written
   # yet is said, and the report is made without it.
   # mapping: app/build/outputs/mapping/<variant>/mapping.txt
+  # The command that builds the measured build and puts it on the phone, as
+  # typed here. The agent `echolot ui` starts is told it, and so is the screen
+  # before it starts; mark --apply names it as the next step. scan drafts the
+  # install task of the variant it measures, with the four
+  # -Pandroid.injected.signing.* arguments where it reads the build unsigned.
+  # The agent may run only echolot, ./gradlew and adb.
+  # install: ./gradlew :app:installRelease
 
 # Scenario window bounds: a GLOB over the slice name.
 # Both are optional — without them the whole trace is the window.
@@ -48,11 +50,22 @@ scenario:
     name: "Choreographer#doFrame*"
     _source: confirmed_by_user
     _evidence: "probe: first frame after bindApplication"
-  # Not read by the code, and deliberately so — there is no performance gate.
-  # Why is in docs/compare.md under "There is no performance gate, on
-  # purpose": the question a budget answers is already answered by the
-  # benchmark that produced the trace. The field records what the team
-  # considers acceptable, which is worth writing down on its own.
+  # How the app opens needs no anchors at all. In place of `start` and `end`:
+  #
+  #   window: launch
+  #
+  # The window is then the launch as the platform records it, from the intent
+  # to its end, the first frame, or to the app's reportFullyDrawn() call when
+  # that comes later. The trace decides which, and the report says so in
+  # window.defined_by. A scenario holds a window or anchors, never both.
+
+  # What the scenario may take, in milliseconds. `analyze` writes it into the
+  # report, and the plain reading (`echolot report --plain`) sets the launch
+  # against it: within it, a little over, far over. Nothing fails when it is
+  # exceeded — there is no performance gate. Why is in docs/compare.md under
+  # "There is no performance gate, on purpose": the question a budget answers
+  # is already answered by the benchmark that produced the trace. Leave the
+  # key out and the reading says no limit is set.
   budget_ms: 2500
 
 # Several journeys in one config: `scenarios:` in place of `scenario:`, never
@@ -92,6 +105,11 @@ runner:
   # is deliberately unsupported:
   # wiping data changes the scenario rather than repeating it.
   reset_policy: force-stop
+  # Launches before the round that are not recorded. The first launch since an
+  # install runs slower than the ones after it — 300–400 ms in a field run —
+  # and collect says when repeat 1 is that launch. Off by default; a round
+  # with a warm-up compares only with one that had as many.
+  # warmup: 1
   # Record what the device was doing to the app: CPU frequency, thermal
   # throttling, free memory, and why a thread went into uninterruptible sleep
   # — the disk flag `io_wait` reads, and the kernel function, which comes back
@@ -105,7 +123,8 @@ runner:
   # Turn it off if the buffer overflows on your device. What you lose is the
   # ability to tell a slower machine from a slower app: the report then says
   # the device state was not recorded, and never that it held steady. `io_wait`
-  # goes silent too, with no disk flag left to read.
+  # cannot look either, with no disk flag left to read, and the report names it
+  # as a detector that could not run rather than as a silent one.
   environment: true
   # What the recording asks for, with the defaults. The categories are atrace's.
   # atrace_categories: [am, wm, gfx, view, dalvik, binder_driver, res, database]
@@ -120,6 +139,11 @@ runner:
   # on for the set and off after it. Off by default because loading the SDK
   # costs the start, so a round with names compares only with one with names.
   # compose_names: false
+  # Why each composable recomposed, on Compose 1.13+ and a debuggable build:
+  # debugging only, since composition runs several times slower with it, and
+  # a round recorded with it compares only with another recorded with it.
+  # Switches compose_names on too.
+  # recomposition_tracing: false
   #
   # mode: command
   # command: >
@@ -128,8 +152,8 @@ runner:
   #
   # mode: gradle
   # The macrobenchmark makes the recording in this mode, so environment,
-  # atrace_categories, buffer_kb, duration_ms, reset_policy, sampling and
-  # compose_names do not apply.
+  # atrace_categories, buffer_kb, duration_ms, reset_policy, sampling,
+  # compose_names, recomposition_tracing and warmup do not apply.
   # gradle_task: ":benchmark:connectedBenchmarkBenchmarkAndroidTest"
   # Where ./gradlew lives, and where the traces are looked for afterwards. A
   # relative path is taken from this file's directory, the way -o is, and
@@ -194,6 +218,8 @@ detectors:
     skip_glob: "*async*"
   runnable_starvation:
     min_runnable_ms: 20
+  # A thread's time on a CPU outside every top-level slice. The share bars
+  # every thread but the main one, whose time is the window's.
   uninstrumented_cpu:
     min_running_ms: 50
     max_covered_pct: 50

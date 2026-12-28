@@ -556,3 +556,285 @@ def test_the_help_names_play_console_and_what_the_verb_writes():
     check("Play Console is one of the inputs", "Play Console" in text, text)
     check("the run log is what it writes", ".echolot/log/runs.jsonl" in text, text)
     check("not that it writes nothing", "writes nothing" not in text, text)
+
+
+# --- a Kotlin class's frame that names `Foo.java` (#590) ----------------------
+
+SYNC = "app/src/main/java/com/example/app/sync/"
+
+KOTLIN_NAMED_JAVA_SOURCES = {
+    SYNC + "Guard.kt": (
+        "package com.example.app.sync\n"
+        "\n"
+        "object Guard {\n"
+        "\n"
+        "    fun <T> run(action: () -> T): T? {\n"        # 5
+        "        return try {\n"
+        "            val value = action()\n"              # 7
+        "            value\n"
+        "        } catch (e: Exception) { null }\n"
+        "    }\n"
+        "}\n"),
+    SYNC + "Sync.kt": (
+        "package com.example.app.sync\n"
+        + "\n" * 10
+        + "class Sync {\n    private fun <T> Task<T>.block() = Guard.run { Tasks.await(this) }\n"   # 12, 13
+        + "\n"
+        + "    fun push(value: String) {\n"              # 15
+        + "        val task = upload(value)\n"
+        + "        log(value)\n"
+        + "        task.block()\n"                        # 18
+        + "    }\n}\n"),
+    SYNC + "Prefs.kt": (
+        "package com.example.app.sync\n"
+        + "\n" * 7
+        + "class Prefs(private val sync: Sync) {\n"       # 9
+        + "    fun write(value: String) {\n"              # 10
+        + "        store(value)\n"
+        + "        sync.push(value)\n"                    # 12
+        + "    }\n}\n"),
+    SYNC + "Planner.kt": (
+        "package com.example.app.sync\n"
+        + "\n" * 2
+        + "class Planner(private val prefs: Prefs) {\n"   # 4
+        + "    fun step() {\n"                            # 5
+        + "        val next = plan()\n"
+        + "        check(next)\n"
+        + "        prefs.write(next)\n"                   # 8
+        + "    }\n}\n"),
+}
+
+PARKED_TOP = """\
+# Crashlytics -
+# Application: com.example.app
+# Version: 1.2.0 (120)
+
+DefaultDispatcher-worker-9 (waiting):tid=30 systid=4301
+       at jdk.internal.misc.Unsafe.park(Native method)
+       at java.util.concurrent.locks.LockSupport.park(LockSupport.java:226)
+       at java.util.concurrent.locks.AbstractQueuedSynchronizer.acquireSharedInterruptibly(AbstractQueuedSynchronizer.java:1139)
+       at java.util.concurrent.CountDownLatch.await(CountDownLatch.java:230)
+       at com.google.android.gms.tasks.Tasks.await(com.google.android.gms:play-services-tasks@@18.1.0:8)
+"""
+
+KOTLIN_FRAMES_NAMED_JAVA = PARKED_TOP + """\
+       at com.example.app.sync.Sync.block$lambda$0(Sync.kt:13)
+       at com.example.app.sync.Guard.run(Guard.java:7)
+       at com.example.app.sync.Sync.block(Sync.kt:13)
+       at com.example.app.sync.Sync.push(Sync.kt:18)
+       at com.example.app.sync.Prefs.write(Prefs.java:12)
+       at com.example.app.sync.Planner.step(Planner.java:8)
+"""
+
+JAVA_NAMES_ONLY = PARKED_TOP + """\
+       at com.example.app.sync.Sync.push(Sync.java:18)
+       at com.example.app.sync.Prefs.write(Prefs.java:12)
+       at com.example.app.sync.Planner.step(Planner.kt:8)
+"""
+
+
+@pytest.fixture
+def kotlin_checkout(tmp_path) -> Path:
+    return write(tmp_path / "checkout", KOTLIN_NAMED_JAVA_SOURCES)
+
+
+def test_a_kotlin_class_frame_that_names_java_is_placed_in_its_kt_file(kotlin_checkout):
+    rep = anr.parse(KOTLIN_FRAMES_NAMED_JAVA)
+    placed, missing = anr.locate(rep, kotlin_checkout)
+    check("all six frames placed", len(placed) == 6 and not missing,
+          ([f.frame for f in placed], missing))
+    guard = next(f for f in placed if f.symbol.endswith("Guard.run"))
+    check("in Guard.kt, at the frame's line, for certain",
+          guard.file == SYNC + "Guard.kt" and guard.line == 7 and guard.exact, guard)
+    check("saying which file the frame named", guard.named == "Guard.java", guard)
+    out = anr.render(rep, (placed, missing))
+    check("no 'another version' line, nor a missing file",
+          "this checkout does not have" not in out and "another version" not in out, out)
+    check("the placement says what the frame named", "the frame names `Guard.java`" in out, out)
+
+
+def test_a_class_declared_in_a_file_of_another_name_is_found(tmp_path):
+    """`FooImpl`, declared in `Foo.kt`, arrives as `(FooImpl.java:M)`."""
+    root = write(tmp_path / "checkout", {
+        "app/src/main/java/com/example/app/Foo.kt":
+            "package com.example.app\n\ninterface Foo\n\n"
+            "internal class FooImpl : Foo {\n    fun go() {\n        work()\n    }\n}\n"})
+    found = anr.place("com.example.app.FooImpl.go(FooImpl.java:7)", anr.source_index(root), root)
+    check("placed in Foo.kt", found is not None
+          and found.file == "app/src/main/java/com/example/app/Foo.kt" and found.exact, found)
+    found = anr.place("com.example.app.Gone.go(Gone.java:7)", anr.source_index(root), root)
+    check("a class the package does not declare stays unplaced", found is None, found)
+
+
+def test_a_frame_with_no_such_class_says_so_by_its_cause(kotlin_checkout):
+    text = KOTLIN_FRAMES_NAMED_JAVA.replace("Planner.step(Planner.java:8)",
+                                            "Gone.step(Gone.java:8)")
+    rep = anr.parse(text)
+    out = anr.render(rep, anr.locate(rep, kotlin_checkout))
+    check("the gap names the file and the class it looked for",
+          "names `Gone.java`" in out and "class `Gone` in `com.example.app.sync`" in out, out)
+
+
+# --- a frame whose line is in another function now (#525) --------------------
+
+FOO = """\
+package com.example.app
+
+class Foo {
+    fun bar() {
+        clear()
+    }
+
+    fun await() {
+        wait()
+    }
+}
+"""
+
+AWAITING = PARKED_TOP + """\
+       at com.example.app.Foo.await(Foo.kt:5)
+       at com.example.app.Foo.bar(Foo.kt:9)
+       at com.example.app.Foo.await(Foo.kt:9)
+"""
+
+
+def test_a_line_now_inside_another_function_is_marked_and_counted(tmp_path):
+    root = write(tmp_path / "checkout", {"app/src/main/java/com/example/app/Foo.kt": FOO})
+    rep = anr.parse(AWAITING)
+    placed, missing = anr.locate(rep, root)
+    by_frame = {f.frame: f for f in placed}
+    off = by_frame["com.example.app.Foo.await(Foo.kt:5)"]
+    check("marked with what the line is in now",
+          off.astray == "line 5 is now inside `bar`, the frame names `await`", off.astray)
+    check("a line inside its own function is not",
+          by_frame["com.example.app.Foo.await(Foo.kt:9)"].astray == "",
+          by_frame["com.example.app.Foo.await(Foo.kt:9)"])
+    out = anr.render(rep, (placed, missing))
+    check("the report shows it beside the line",
+          "← line 5 is now inside `bar`, the frame names `await`" in out, out)
+    check("two of three: probably not the build, with its version",
+          "2 of the 3 frames placed land outside the function they name" in out
+          and "(1.2.0 (120))" in out, out)
+    got = anr.summary(rep, (placed, missing))["code"]
+    check("json: astray per frame and the verdict",
+          got["not_the_build"] is True
+          and sum(1 for f in got["placed"] if f["astray"]) == 2, got)
+
+
+def test_a_checkout_of_the_build_has_no_such_line(tmp_path):
+    right = ("package com.example.app\n\nclass Foo {\n"
+             "    fun await() {\n        wait()\n    }\n\n"
+             "    fun bar() {\n        await()\n    }\n}\n")
+    root = write(tmp_path / "checkout", {"app/src/main/java/com/example/app/Foo.kt": right})
+    rep = anr.parse(PARKED_TOP + "       at com.example.app.Foo.await(Foo.kt:5)\n"
+                                 "       at com.example.app.Foo.bar(Foo.kt:9)\n")
+    placed, missing = anr.locate(rep, root)
+    out = anr.render(rep, (placed, missing))
+    check("no frame marked", not any(f.astray for f in placed),
+          [(f.frame, f.astray) for f in placed])
+    check("and no word of another build", "probably not the build" not in out, out)
+
+
+def test_a_bridge_beside_its_method_is_no_stale_line(tmp_path):
+    root = write(tmp_path / "checkout", {"app/src/main/java/com/example/app/Foo.kt": FOO})
+    rep = anr.parse(PARKED_TOP + "       at com.example.app.Foo.bar(Foo.kt:5)\n"
+                                 "       at com.example.app.Foo.bar(Foo.kt:3)\n")
+    placed, _ = anr.locate(rep, root)
+    check("the class declaration's line beside a matching frame is not counted",
+          not any(f.astray for f in placed), [(f.frame, f.astray) for f in placed])
+
+
+# --- a line past the end of its file: Kotlin's inlined code (#725) -----------
+
+# Kotlin numbers the body of an `inline fun` it copied into a caller with the
+# lines after the caller file's last one. Each filler below has 16 lines and
+# declares `fill`; three of the four frames are past the end of their file.
+_FILLER = """\
+package com.example.app.filler
+
+import com.example.app.db.Db
+
+class {name} {{
+
+    fun fill(db: Db) {{
+        val items = db.loadList<Item>("{name}")
+        db.insert(items)
+    }}
+
+    private fun unused() {{
+    }}
+}}
+
+// end
+"""
+
+INLINED = """\
+# Crashlytics -
+# Application: com.example.app
+# Platform: android
+# Version: 1.2.3 (45)
+
+main (blocked):tid=1 systid=1001 | waiting to lock <0x0a714d13> (java.lang.Object) held by thread 12
+       at com.example.app.filler.ScenarioFiller.fill(ScenarioFiller.kt:18)
+       at com.example.app.filler.DatabaseFiller.fillMain(DatabaseFiller.kt:5)
+       at android.app.Instrumentation.callApplicationOnCreate(Instrumentation.java:1277)
+
+Worker-2 (waiting):tid=12 systid=1012
+       at jdk.internal.misc.Unsafe.park(Native method)
+       at com.example.app.filler.PerkFiller.fill(PerkFiller.kt:20)
+       at com.example.app.filler.GoodFiller.fill(GoodFiller.kt:17)
+       at java.lang.Thread.run(Thread.java:1012)
+"""
+
+_DATABASE_FILLER = """\
+package com.example.app.filler
+
+class DatabaseFiller {
+    fun fillMain() {
+        ScenarioFiller().fill(db)
+    }
+}
+"""
+
+
+def filler_checkout(tmp_path: Path) -> Path:
+    """The three fillers and the caller of one, in a checkout."""
+    src = "app/src/main/kotlin/com/example/app/filler"
+    files = {f"{src}/{name}.kt": _FILLER.format(name=name)
+             for name in ("ScenarioFiller", "PerkFiller", "GoodFiller")}
+    files[f"{src}/DatabaseFiller.kt"] = _DATABASE_FILLER
+    return write(tmp_path / "checkout", files)
+
+
+@pytest.fixture
+def fillers(tmp_path) -> Path:
+    return filler_checkout(tmp_path)
+
+
+def test_a_line_past_the_end_of_its_file_is_placed_at_the_function_it_names(fillers):
+    report = anr.parse(INLINED)
+    placed, missing = anr.locate(report, fillers)
+    check("every frame is placed", len(placed) == 4 and not missing, (placed, missing))
+    fill = next(f for f in placed if f.symbol.endswith("ScenarioFiller.fill"))
+    check("at the declaration of `fill`, with the frame's line kept",
+          fill.at == 7 and fill.line == 18 and not fill.astray, fill)
+    check("and says it is inlined code",
+          fill.inlined == "line 18 is past the end of the file: inlined code, "
+                          "placed at `fill`", fill.inlined)
+    check("three of four such frames are not another build",
+          anr.astray(placed, report) is None, [(f.frame, f.astray) for f in placed])
+    text = anr.render(report, (placed, missing))
+    check("the report places it at the declaration",
+          "ScenarioFiller.kt:7  ← line 18 is past the end of the file: inlined code, "
+          "placed at `fill`" in text, text)
+    check("and does not send the reader to another build",
+          "not the build that froze" not in text and "in no function now" not in text, text)
+
+
+def test_a_line_past_the_end_of_a_file_without_that_function_is_still_astray(fillers):
+    report = anr.parse(INLINED.replace("PerkFiller.fill(", "PerkFiller.load("))
+    placed, _ = anr.locate(report, fillers)
+    load = next(f for f in placed if f.symbol.endswith("PerkFiller.load"))
+    check("a file that declares no `load` does not explain the line",
+          load.astray == "line 20 is in no function now" and not load.inlined, load)
+

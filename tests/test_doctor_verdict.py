@@ -128,7 +128,7 @@ def test_a_self_check_that_could_not_run_is_recorded_as_failed(
     monkeypatch.setattr(selftest, "run", offline)
     # The full `doctor` resolves the binary itself before the self-check, to
     # print its path; offline with an empty cache that alone exits 2 (#277).
-    monkeypatch.setattr("echolot.main.resolve_binary_path",
+    monkeypatch.setattr("echolot.tp.resolve_binary_path",
                         lambda tp_binary=None: tp_binary or "trace_processor_shell")
     assert main(argv) == 1
     assert "could not run" in capsys.readouterr().out
@@ -250,10 +250,47 @@ def _fired(toolchain: dict) -> dict:
      "trace_processor v48.0 (custom binary from --tp-binary, pin bypassed)"),
     ({"trace_processor": None, "source": "toolchain.tp_binary", "binary": CUSTOM},
      "trace_processor unknown (custom binary from toolchain.tp_binary, pin bypassed)"),
-    ({"trace_processor": "v56.1", "source": "pinned", "binary": None},
-     "trace_processor v56.1"),
+    ({"trace_processor": "v59.1", "source": "pinned", "binary": None},
+     "trace_processor v59.1"),
 ], ids=["local.yml", "flag", "no version", "pinned"])
 def test_the_report_footer_names_whose_binary_ran(toolchain, footer):
     """Only `--tp-binary` was marked, so a local.yml binary read as the pin."""
     last = report_mod.to_markdown(_fired(toolchain)).splitlines()[-1]
     assert last == f"<sub>{footer}</sub>", last
+
+
+# --- adb ------------------------------------------------------------------------
+
+ADB_VERSION = ("Android Debug Bridge version 1.0.41\nVersion 35.0.2-12147458\n"
+               "Installed as {path}\nRunning on Linux\n")
+
+
+@pytest.mark.parametrize("adb", ["missing", "there", "silent"])
+def test_the_environment_says_where_adb_is_or_that_it_is_not_on_path(
+        tmp_path, monkeypatch, capsys, handed, adb):
+    """`scan` notes an adb that is not on PATH; doctor's environment says the
+    same, and passes all the same: a machine with no phone needs no adb."""
+    if adb != "missing" and os.name == "nt":
+        pytest.skip("the stand-in adb is a shell script")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "adb"
+    if adb == "there":
+        # `echo` is the shell's own: PATH below holds nothing but this adb.
+        fake.write_text("#!/bin/sh\n" + "".join(f"echo '{line}'\n" for line in
+                                                ADB_VERSION.format(path=fake).splitlines()), encoding="utf-8")
+    elif adb == "silent":
+        fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    if adb != "missing":
+        fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.chdir(tmp_path)
+
+    assert main(["doctor", "--tp-binary", "/opt/flag/tp"]) == 0
+    out = capsys.readouterr().out
+    row = next((ln for ln in out.splitlines() if ln.split()[:1] == ["adb"]), None)
+    said = {"missing": "not on PATH: no device can be asked (it ships in the Android SDK platform-tools)",
+            "there": f"35.0.2-12147458  ({fake})",
+            "silent": f"version unknown  ({fake})"}[adb]
+    assert row is not None and row.split(None, 1)[1].strip() == said, out
+    assert handed == ["/opt/flag/tp"], handed

@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from echolot import hunt as hunt_mod  # noqa: E402
 from echolot import recorder, state  # noqa: E402
+from echolot.mark import Markers
 from tests.support import check  # noqa: E402
 
 
@@ -33,15 +34,22 @@ def _old(minutes: int) -> str:
 
 
 def test_no_resume_question_while_the_investigation_collects() -> None:
-    hunt = {"status": "open", "question": "cold start", "touched_at": _old(40),
+    hunt = {"n": 2, "status": "open", "question": "cold start", "touched_at": _old(40),
             "opened_at": _old(60)}
     st = {"traces": {"count": 5}, "report": None, "hunt": hunt,
-          "collect": {"status": "running"}}
-    check("a collect in flight is the investigation working",
+          "collect": {"status": "running", "hunt": 2}}
+    check("a collect in flight inside it is the investigation working",
           not hunt_mod.needs_choice(hunt, st))
-    st["collect"] = {"status": "done"}
+    st["collect"] = {"status": "done", "hunt": 2}
     check("once it is done, an old investigation is asked about again",
           hunt_mod.needs_choice(hunt, st))
+    # #498: a baseline recorded outside it attached the next `/echolot` to a
+    # two-month-old investigation without the question.
+    for outside in ({"status": "running", "hunt": None}, {"status": "running", "hunt": 1},
+                    {"status": "running"}):
+        st["collect"] = outside
+        check("a collect outside it does not stand in for its work",
+              hunt_mod.needs_choice(hunt, st), outside)
 
 
 def test_leftover_markers_are_found_by_the_config_s_prefix(tmp_path: Path) -> None:
@@ -70,7 +78,7 @@ def test_an_end_left_without_its_begin_is_still_a_leftover(tmp_path: Path) -> No
     src.parent.mkdir(parents=True)
     src.write_text("fun load() {\n    work()\n"
                    "    android.os.Trace.endSection() // echolot:mark\n}\n", encoding="utf-8")
-    left = hunt_mod.leftovers(tmp_path)
+    left = Markers(tmp_path).leftovers()
     check("no marker by the prefix", left["markers"] == 0, left)
     check("but the tagged line is counted", left["lines"] == 1, left)
     check("and its file named", left["files"] == ["app/src/main/java/com/example/app/Store.kt"],
@@ -85,14 +93,17 @@ def test_an_end_left_without_its_begin_is_still_a_leftover(tmp_path: Path) -> No
 def test_a_record_is_written_whole_or_not_at_all(tmp_path: Path, monkeypatch) -> None:
     hunt_mod.save(tmp_path, {"n": 1, "status": "open", "question": "kept"})
 
-    write = Path.write_text
+    from echolot import atomic
+    opened = atomic.os.open
 
-    def cut(self, data, encoding=None):
-        # Half of it reaches the disk, as when the process is killed mid-write.
-        write(self, data[:len(data) // 2], encoding=encoding)
+    def cut(path, flags, mode=0o777):
+        # The temporary file is opened, and the process is killed before
+        # anything is moved into place (#724: each writer has its own).
+        fd = opened(path, flags, mode)
+        atomic.os.close(fd)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(Path, "write_text", cut)
+    monkeypatch.setattr(atomic.os, "open", cut)
     try:
         hunt_mod.save(tmp_path, {"n": 1, "status": "open", "question": "new"})
     except KeyboardInterrupt:

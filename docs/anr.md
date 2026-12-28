@@ -1,11 +1,13 @@
 # ANRs
 
-[← Docs index](README.md) · [README](../README.md)
+[← Docs index](README.md) · [README](../README.md) · **English** · [Русский](ru/anr.md)
 
 A trace answers "where did the time go". An ANR is a different question: the
 app stopped answering, the system gave up waiting, and the report arrived from
 a phone you do not have. echolot reads that report, points its frames at files
 in your checkout, and — when you can record the freeze — measures it.
+What the reader was built on, and why its rules are what they are, is in
+[ANR field notes](anr-notes.md).
 
 ## The report, and where it comes from
 
@@ -18,11 +20,13 @@ writes is its own line in `.echolot/log/runs.jsonl` under the working
 directory — the run log every command keeps, which `ECHOLOT_NO_RECORD=1`
 switches off.
 
-Three places produce the same artifact, and the frames in them are identical:
+Three places produce the same artifact, and the frames in them are identical;
+an agent's Crashlytics tool gives a fourth, smaller one:
 
 | source | how to get it | what it adds |
 |---|---|---|
 | Crashlytics | export from the issue page | version and build, unminified frames |
+| Crashlytics, through an agent's tool | an event, as the tool returns it | the build's revision and Crashlytics' own reading — and **one thread**, see [below](#a-crashlytics-event-from-an-agents-tool) |
 | Play Console | an ANR cluster in Android Vitals | nothing extra, and **no lock ownership** — see below |
 | the device itself | `adb shell dumpsys dropbox --print data_app_anr` | **the reason** — `Subject: Input dispatching timed out …` |
 
@@ -35,7 +39,7 @@ The thread signature differs per source — Crashlytics writes
 so the reader decides which it is from how the file announces its threads.
 Zero threads is never reported as a clean bill: it exits 2, with the reason, on
 a file that is not there, on one in which nothing announces a thread the way
-any of the three sources does, and on one that reads as a source and yields no
+any of the sources above does, and on one that reads as a source and yields no
 threads.
 
 > [!IMPORTANT]
@@ -47,6 +51,62 @@ threads.
 > and the report names that class and says the holder is not in the file. If
 > you can get the same freeze out of Crashlytics or off a device, that export
 > is worth more.
+
+### A Crashlytics event from an agent's tool
+
+An agent reaches Crashlytics through a tool — an MCP server's
+`crashlytics_batch_get_events` and the like — and gets an event, not the
+console's export. `anr` reads that too, saved to a file as the tool returned
+it, in any of three forms:
+
+| form | what it looks like |
+|---|---|
+| YAML, as the tools print it | `- name: …`, `issue: \|`, `threads: \|` over `Thread: main` and `at …` lines; most fields are a small YAML document inside a string |
+| JSON, in the API's shape | one event, a list of them, or `{"events": […]}`; `threads` is a list of `{name, frames: [{symbol, file, line}]}`, or the same text as above |
+| the thread text alone | `Thread: main`, then `at android.os.MessageQueue.next (MessageQueue.java:355)`, `at __epoll_pwait`, `... frames omitted ...` |
+
+The file is told from a dump by the fields only an event has (`threads`,
+`eventId`, `bundleOrPackage`, `buildStamp`, `processState`, `blameFrame`), and
+the thread text by its `Thread:` lines. From a file of several events — what a
+batch call returns — the first is read and the report says how many there
+were: give `anr` one event per file.
+
+What an event adds over a dump is printed under the header: the issue's title
+and subtitle, which is Crashlytics' own reading of the mechanism ("ANR
+triggered by a deadlock involving the main thread"); whether the app was in
+the foreground or the background (`processState`); the revision the build was
+made from (`buildStamp`), which is then held against the checkout (see [From a
+frame to a file](#from-a-frame-to-a-file)); and the names of the custom keys
+the app set. Only their names: some values identify a user or a session, and a
+report is not where to copy them — read the ones you need in the event.
+`exceptions`, `logs` and `breadcrumbs` are not read. `--json`: `event`.
+
+What it takes away is most of what this reader is for. In the shape the tools
+give, an event holds **one thread** — the one Crashlytics blamed — with no
+state, no tid and no lock note; of 30 events taken from one app's top issues,
+29 had exactly one thread, one had none, and 25 of the 29 stacks were cut
+after 18 or 19 frames.
+Its frames are read as any source's are: the main thread is found by its name
+or by `ActivityThread.main`, an idle looper and a garbage collection read as
+they do in a dump, a cut stack is counted, and the frames are placed in the
+checkout. No state is made up: the report says the input has none. But no lock
+chain can come out of it — who held the monitor a thread wanted, what the
+threads it does not carry were doing, and what the other side of a binder call
+was doing are not in it. The report says so first under what it does not say,
+and names where the full dump is: the console's export of the same event, or
+the device's own record. An event whose one thread is a worker says that the
+main thread is not in it, rather than reading as if the worker were the whole
+story.
+
+> [!IMPORTANT]
+> **When the question is a lock, ask for the export.** A deadlock is two
+> threads and a monitor, and an event as the tools give it has one thread and
+> no monitor. When Crashlytics' subtitle says "deadlock", the report says so,
+> and the console's export of the event — or the device's record — is the
+> input that can answer it.
+
+An event with no thread in it exits 2 and says that is what it was, and so
+does a Crashlytics export with no thread.
 
 ### Making one on purpose
 
@@ -121,6 +181,35 @@ did.
 `nativePollOnce` means it was **idle** when the dump was taken. Whatever caused
 the freeze had already let go, or never ran on that thread at all. Reading the
 top frame as the culprit sends an investigation into Android's message queue.
+The main thread is the one named `main`, or, when the file calls it by the
+process's name — as a stack written by a native unwinder does — the one running
+`ActivityThread.main`; the report keeps that name and says it is the main
+thread. In that format the looper wait can show only as native frames
+(`Looper::pollOnce`, ART's JNI entry and exit) above `MessageQueue.next` or
+`nextLegacy`, and that reads as idle too; the unwinder's own frames on top
+(`unwindstack::SignalHandler` and what it calls) decide nothing. A file with no
+main thread at all says so under what it does not say.
+
+**A main thread stopped for a garbage collection** is the other case to know.
+ART's native frames on top name the collection —
+`Heap::WaitForGcToCompleteLocked` under `AllocateInternalWithGc`, or
+`CollectGarbageInternal` when the thread ran one itself — and the device's
+record says it in the state too, `WaitingForGcToComplete`. The managed frame
+under them (`Choreographer$FrameData.allocateFrameTimelines` on a real report)
+is where the thread ran into the collection, not why one was needed: that is
+how much the whole app allocates and keeps on the heap. The report says so in
+words, and with nothing of the app on any stack it no longer says "no line of
+yours to open": it says those lines are the app's, and that a trace of the same
+scenario read by `gc_pressure`, or a heap dump, is where they are found. Other
+threads stopped for the same collection are named — each was allocating at
+that moment — and so are the runtime's own heap lines when the record has them:
+`Heap: 2% free, 251MB/256MB`, `Max memory`, the blocking collections. A
+collection asked for by name, `System.gc()` reaching `Runtime.gc`, is that
+call's and not the heap's. A main thread asleep in its own code, or denied a
+monitor, is not this. `--json`: `main.waiting_for` is `"gc"`; `main.gc` has the
+frame, whether the thread ran the collection, and its `cause` — `allocation`,
+`explicit` or null; `working[].waiting_for` says the same of each thread, and
+`heap` holds the runtime's lines.
 
 **When every frame belongs to the platform or a library**, it says that in
 those words. One of the ten sample reports had not a single frame outside them
@@ -130,20 +219,35 @@ The library frames nearest to the app are then listed as leads: the platform is
 a dead end, and a library the app drives points at the app's own setup of it.
 A thread standing inside a library is one of them, and its stack shows the
 frame where the library was entered: `Gson.fromJson` under the adapter's
-`read`.
+`read`. A thread standing in a binder call into the platform keeps, under
+`BinderProxy.transactNative`, the interface proxy that names the call and the
+frame that made it: `IJobCallback$Stub$Proxy.acknowledgeStopMessage` under
+`JobServiceEngine$JobHandler.ackStopMessage`. Some platform frames are leads
+in their own right, printed after the verdict (`--json`: `leads`): that one says
+the main thread was telling the system a JobScheduler job had stopped, and the
+app's WorkManager or JobService setup is where to read next.
 
 **Then the threads that were doing something.** A dump holds fifty threads on a
 quiet app and three hundred on a busy one, nearly all asleep, and striking out
 the idle ones is most of the work: loopers waiting in `nativePollOnce`, pools
 waiting on a queue for work, coroutine workers parked, runtime daemons and the
-runtime's own housekeeping, binder pools, a `Timer`, OkHttp's `TaskRunner` and
-the GMS dynamite loop idling, threads waiting on a descriptor in `epoll`,
-`ppoll` or a `Selector`, and threads asleep — `Thread.sleep`, a futex, a
-pthread condition. A blocked thread is never struck out, whatever its stack
-says, and neither is a runnable one. Nor is a thread with work above the idle
-frame: a frame of the app's, or `Binder.execTransact` serving a call — a
-`Timer` running the app's task, the finalizer daemon in an app's
-`finalize()`, a binder thread inside a provider's `query`. The main thread is
+runtime's own housekeeping, binder pools, a `Timer`, OkHttp's `TaskRunner`,
+okio's watchdog waiting for a timeout and the GMS dynamite loop idling,
+threads waiting on a descriptor in `epoll`, `ppoll` or a `Selector`, and
+threads asleep — `Thread.sleep`, a futex, a pthread condition. A blocked
+thread is never struck out, whatever its stack says, and neither is a
+runnable one, except the `Signal Catcher` writing the dump itself
+(`SignalCatcher::HandleSigQuit`). Nor is a thread with work above the idle
+frame: a frame of the app's, `Binder.execTransact` serving a call, or a
+network call under way — OkHttp's `RealCall` or `ConnectPlan`, a TLS
+handshake, `Socket.connect` — such as a `Timer` running the app's task, the
+finalizer daemon in an app's `finalize()`, a binder thread inside a
+provider's `query`, or a worker in a TLS handshake reading the socket in
+`ppoll`. OkHttp's HTTP/2 reader waits in the same read for as long as a
+connection is open, and is still struck out. A stack the source cut short
+(`... frames omitted ...`) is never struck out on its native top alone, since
+the app's frames may be below the cut; it is listed with "stack cut after N
+frames", and `--json` has the count as `cut`. The main thread is
 idle only at its looper. A thread queued on a lock is listed once, under its
 chain. The rest are listed by the frame nearest the app — its own where there
 is one, a library's where there is not — with the top frame beside it. The top
@@ -162,10 +266,14 @@ The device's own record does. A machine where `system_server` and
 that blocked itself, and the table is the only thing in a report that can tell
 them apart. The markdown shows the six busiest rows; `--json` has the table.
 
-**Then what it cannot say.** No reason, when the source has none — and the
+**Then what it cannot say.** For a Crashlytics event from an agent's tool,
+first, the threads, states and locks it does not carry, and where the full
+dump is. No main thread, when the file has none. No reason, when the source has none — and the
 sentence names the kind of file that was read and points at the one record that
 carries a reason. No durations at all — a dump is one moment, and how long
-anything took comes from a trace. Lines it could not read, counted.
+anything took comes from a trace. For a main thread stopped for a collection,
+whose allocations made it necessary, and how full the heap was when the file
+has no heap line. Lines it could not read, counted.
 
 ## From a frame to a file
 
@@ -173,8 +281,10 @@ anything took comes from a trace. Lines it could not read, counted.
 echolot anr report.txt --root .
 ```
 
-`--root` is the working directory unless another is named, so run from the
-checkout the command places frames without being asked; a directory with no
+`--root` is the project's checkout unless another is named, as for `analyze`:
+`project.root`, else the folder of the nearest `echolot.yml` from here up, else
+the working directory. So run from anywhere in the checkout the command places
+frames without being asked; a directory with no
 sources in it costs the report nothing.
 
 A java frame carries its own source location: the compiler wrote the file name
@@ -191,6 +301,15 @@ and it names the others; that includes several whose directories all end in
 the package, such as one class in `src/debug` and `src/release`.
 `mark --from-anr` marks only frames placed for certain and names the rest.
 
+A deobfuscated stack can name a Kotlin class's file `Guard.java`. When the
+checkout has no file of that name, the frame is placed in `Guard.kt` of its
+package, in the file a top-level function's `GuardKt` comes from, or in the
+`.kt` file of its package that declares the class (`FooImpl` in `Foo.kt`). Such
+a frame is placed for certain, and the placement says which file the frame
+named (`--json`: `named`). A frame that is not placed even so is listed under
+what the report does not say by its cause: the file it names and the class
+its package does not declare.
+
 The checkout also decides which frames are the project's at all. Without one
 that is a list — the platform's packages and those of the libraries every app
 carries — and a library missing from it reads as the app's own. With one, the
@@ -206,10 +325,27 @@ declares until the build's mapping names it back, as the next section says.
 > **Check out the build the report came from.** Line numbers are the first
 > thing to go stale. On a report from 26.15.1 read against a working tree,
 > 103 frames of 116 landed on an import, on a blank line, on a constant, in a
-> different function, or past the end of the file. `mark --from-anr` does two
-> things about that: it refuses each such frame with its own reason, and when
-> most of the frames land somewhere it does not recognise, it adds one sentence
-> saying the checkout is probably not the build that froze.
+> different function, or past the end of the file. `anr` checks every line it
+> places against the function the frame names, and marks one that is not in
+> it: "line 138 is now inside `clearAll`, the frame names `await`" (`--json`:
+> `astray`). `mark --from-anr` refuses each such frame with its own reason.
+> When most of the frames land outside their function, both add one sentence
+> saying the checkout is probably not the build that froze, with the build's
+> version (`--json` of `anr`: `code.not_the_build`). A line inside another
+> function counts towards that only when the build's mapping did not have to
+> name the frames back: R8 moves lines on the build that froze too. A
+> Kotlin `inline fun` does it on any build, so one such frame proves nothing.
+> It also numbers the inlined body past the end of the calling file. A line
+> past the end, in a file that declares the function the frame names, is
+> placed at that declaration with "line 35 is past the end of the file:
+> inlined code, placed at `fill`" (`--json`: `at` and `inlined`), `mark
+> --from-anr` proposes that function, and neither counts it as another build.
+>
+> A Crashlytics event from an agent's tool names the revision the build was
+> made from. With it, the report says over the placed frames whether this
+> checkout is that commit, and when it is not, the command that checks it
+> out — `git worktree add --detach <dir> <revision>`, then `--root <dir>`
+> (`--json`: `code.checkout`, `code.is_the_build`).
 
 ### A minified build
 
@@ -223,8 +359,10 @@ console that was never given the build's mapping. Such a frame is in no file
 of the checkout and in no package it declares, so the report finds nothing
 of the project in it and says every frame belongs to the platform or a
 library. `--mapping` names the build's `mapping.txt`. Without the flag,
-`project.mapping` of the `echolot.yml` under `--root` is used, the key
-`analyze` reads; `mark --from-anr` reads it from the config it reads.
+`project.mapping` of the project's `echolot.yml` is used (the one under
+`--root` when `--root` is named), the key
+`analyze` reads; `mark --from-anr` takes the same `--mapping`, or reads the
+key from the config it reads.
 
 The frames are named back before anything else is read, the way R8's own
 `retrace` does it: by the line, out through the methods inlined there. So
@@ -241,18 +379,26 @@ stays as it was.
 
 The header says how many frames the mapping named back. A frame it has no
 place for, with its line in no range of its method or a method its class
-does not have, keeps R8's method name and loses the line. The right mapping
-leaves no such frame and another build's leaves many, so from a tenth of the
-frames up the header warns. A record whose frames name their files after a
-mapping, `r8-map-id-<id>`, says which one it needs: when no frame carries
-this mapping's `pg_map_id`, the header says so and no frame is named back.
-A frame of a class R8 kept, which reads as the source does, is named back
-on a line in one of R8's ranges only beside a frame that is unmistakably
-R8's, so a record of a build that kept its names keeps its lines. Without a
-mapping, the frames that still read as R8 named them are listed under what
-the report does not say, with the flag that names them. `--json` has both:
-`retrace` with `frames`, `outside` and, for another build's mapping,
-`map_id`; and `minified`.
+does not have, keeps R8's method name and loses the line. A line below the
+method's first range is not one of them: R8 writes no range for a method's
+entry, and a thread blocked entering a `synchronized` method is printed there,
+so that frame is named back to the method, with no line. Another build's
+mapping leaves many such frames, and the right one now and then leaves one:
+R8 merges lambdas into a synthetic class and writes no range for a line the
+runtime prints there. So one such frame is said and not warned about, and
+from two of them and a tenth of the frames up the header warns. A record
+whose frames name their files after a mapping, `r8-map-id-<id>`, says which
+one it needs: when no frame carries this mapping's `pg_map_id`, the header
+says so and no frame is named back; when they carry it, the mapping is this
+build's, and the header says so instead of warning, however many frames it
+missed. A frame of a class R8 kept, which reads as the source does, is named
+back on a line in one of R8's ranges only beside a frame that is
+unmistakably R8's, so a record of a build that kept its names keeps its
+lines. Without a mapping, the frames that still read as R8 named them are
+listed under what the report does not say, with the flag that names them.
+`--json` has both: `retrace` with `frames`, `outside` and the map id the
+frames carry, `matched_map_id` when it is this mapping's and `map_id` when it
+is another build's; and `minified`.
 
 ## Markers from a stack
 
@@ -269,13 +415,17 @@ code and the same tag.
 
 Most proposals will not be applicable, and the reasons are the useful part:
 
-- **the line falls inside another function than the frame names** — the
-  compiler moved it, and bracketing where the line landed would put a marker
-  named after one function around the body of another. The name is read the
+- **the line falls inside another function than the frame names** — another
+  build, an inlined function, or the compiler moved it, and bracketing where
+  the line landed would put a marker named after one function around the body
+  of another. The name is read the
   way the compiler wrote it: a member of a companion, a nested class or an
   `object` is that member, and a lambda — a class of its own,
   `load$lambda$0`, or javac's `lambda$load$0` — is the function it was written
   in;
+- **an expression body** — `fun save(v: String) = store.put(v)` is a function
+  with no block to bracket: rewrite it as a block, or mark the caller. It is
+  not counted as a line from another build;
 - **a `return` in the body** — a begin/end pair leaks the section on the early
   path;
 - **the body is on one line** — `remove` could not take it out without taking
@@ -287,6 +437,12 @@ Most proposals will not be applicable, and the reasons are the useful part:
 - **a frame outside `instrumentation.allowed`** — shown as a row and refused,
   not left out: it is still on the stack, and the frame under it may be the
   allowed caller to mark instead.
+
+A method on the stack twice is said to call itself, so its marker opens inside
+itself. Not when one of the two frames is on a line in no function, such as
+the class declaration: that is the bridge the compiler adds for a generic
+interface (`create(Context): Object` for `Initializer<Unit>`), and it is
+passed over.
 
 ## Measuring the freeze
 

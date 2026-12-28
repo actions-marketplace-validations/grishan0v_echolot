@@ -303,6 +303,31 @@ def test_init_outside_a_git_root_says_what_it_did_not_write(tmp_path: Path) -> N
           "/.echolot/" in (repo / ".gitignore").read_text(encoding="utf-8"), said)
 
 
+@pytest.mark.parametrize("eol", ["\r\n", "\n"])
+@pytest.mark.parametrize("last", [True, False], ids=["ends-with-eol", "no-final-eol"])
+def test_init_appends_to_the_gitignore_in_its_own_line_endings(
+        tmp_path: Path, eol: str, last: bool) -> None:
+    """Read as text and written back whole, a CRLF .gitignore came back LF,
+    and every line of the project's showed as changed (#741)."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    before = eol.join(["build/", "*.iml", "local.properties"]).encode() + (
+        eol.encode() if last else b"")
+    (repo / ".gitignore").write_bytes(before)
+    said = init(repo)
+    after = (repo / ".gitignore").read_bytes()
+    check("the project's bytes are unchanged", after.startswith(before), after)
+    added = after[len(before):]
+    check("echolot's block follows, in the file's line endings",
+          added == (("" if last else eol) + eol + "# echolot: traces and the machine-local config"
+                    + eol + "/.echolot/" + eol + "/local.yml" + eol).encode(), added)
+    check("and no line ending of the other kind",
+          b"\n" not in after.replace(b"\r\n", b"") if eol == "\r\n" else b"\r" not in after,
+          after)
+    check("init says it", "↑ .gitignore" in said, said)
+
+
 # --- the hunt, opened first and closed last --------------------------------
 
 def _report(fired: bool) -> dict:
@@ -368,7 +393,9 @@ def test_the_hunt_command_opens_before_anything_is_recorded_and_closes_after() -
     opens = text.find('echolot hunt "<')
     collects = text.find("echolot collect")
     run_section = text.find("## The run")
-    closes = text.find("echolot hunt --done")
+    # The first `--done` may close the investigation a new one replaces,
+    # when it came to something (#497): this one closes in its own section.
+    closes = text.find("echolot hunt --done", text.find("## Closing the investigation"))
     check("the command opens an investigation", opens >= 0)
     check("with the change", "--since" in text[opens:text.find("\n", opens)])
     check("before it records anything", 0 <= opens < collects, (opens, collects))
@@ -378,17 +405,175 @@ def test_the_hunt_command_opens_before_anything_is_recorded_and_closes_after() -
 
 def test_the_skill_says_what_hunt_with_words_means_once() -> None:
     skill = _read("skills/echolot/SKILL.md")
-    defined = [ln for ln in skill.splitlines() if ln.startswith("- `/echolot hunt <words>`")]
+    defined = [ln for ln in skill.splitlines() if "`hunt <words>`" in ln and ln.startswith("|")]
     check("`/echolot hunt <words>` has one definition", len(defined) == 1, defined)
     row = next(ln for ln in skill.splitlines() if ln.startswith("| `hunt`"))
     check("the hunt row says the investigation is opened and closed",
           "opens the investigation" in row and "closes" in row, row)
 
 
+# --- words that are not a hunt (#497) ----------------------------------------
+
+def _routes(text: str) -> list[str]:
+    """The rows of the door's table of words, in their order."""
+    start = text.index("| the words ask for | the route |")
+    rows = []
+    for line in text[start:].splitlines()[2:]:
+        if not line.startswith("|"):
+            break
+        rows.append(line)
+    return rows
+
+
+def test_the_door_sends_words_where_they_ask_to_go() -> None:
+    """A baseline, an ANR and a question about last month's traces all went
+    to a new hunt, which closed the open investigation without asking."""
+    rows = _routes(_read("skills/echolot/SKILL.md"))
+    check("four routes: an ANR, traces on disk, a measurement, then a hunt", len(rows) == 4
+          and [r.split("|")[1].split(":")[0].strip() for r in rows]
+          == ["an ANR", "traces already on disk, no device", "a measurement with nothing to blame",
+              "a regression to find"], rows)
+    anr, disk, measure, regression = rows
+    check("an ANR is `echolot anr`", "`echolot anr <the report's file> --root .`" in anr
+          and "echolot collect" not in anr and 'echolot hunt "' not in anr, anr)
+    check("traces on disk are analysed, nothing recorded",
+          "`echolot analyze <those traces, named> -c echolot.yml`" in disk
+          and "no `collect` and no `--hunt`" in disk and "echolot collect" not in disk, disk)
+    check("a measurement records and analyses outside any investigation",
+          disk.find("echolot analyze") >= 0 and measure.find("`echolot collect -c echolot.yml`")
+          < measure.find("`echolot analyze <the traces it printed, named>")
+          and "both without `--hunt`" in measure and 'echolot hunt "' not in measure, measure)
+    check("a regression is the hunt", "the `echolot-hunt` skill with those words" in regression,
+          regression)
+
+
+def test_words_with_an_investigation_open_are_a_question_never_a_hunt() -> None:
+    skill = _read("skills/echolot/SKILL.md")
+    regression = _routes(skill)[-1]
+    check("with one open, ask first, the new one first",
+          "With one open, ask first" in regression and '"something new" first' in regression
+          and 'never `echolot hunt "<words>"` before the human has answered' in regression,
+          regression)
+    flat = " ".join(skill.split())
+    check("the rule that skipped the question is gone",
+          "`resume-or-new` question is not asked" not in flat
+          and "means the same" not in flat, flat[:200])
+    check("and the resume-or-new rule names the hunt's words too",
+          "`/echolot hunt <words>` — and an investigation is open, ask this same question "
+          "whatever `next` says" in flat, flat)
+    plugin = (Path(__file__).resolve().parent.parent / "plugins/echolot/skills/echolot/SKILL.md"
+              ).read_text(encoding="utf-8")
+    flat = " ".join(plugin.split())
+    check("the plugin's door follows: no hunt that skips the question",
+          "the open investigation is not asked about" not in flat
+          and "With an investigation open, ask first" in flat, flat)
+    check("and routes words as the guide does, which it names",
+          'as `echolot guide` says under "A request in words"' in flat, flat)
+    guide = " ".join((Path(__file__).resolve().parent.parent / "echolot/guide/overview.md")
+                     .read_text(encoding="utf-8").split())
+    for route in ("A request in words is not always a hunt", "`echolot anr <the report's file> --root .`",
+                  "`echolot collect`, then `echolot analyze`", "no `--hunt`, nothing filed",
+                  "the human is asked first whether to carry on with it or start a new one"):
+        check(f"the guide says {route}", route in guide, guide)
+
+
+def test_resume_or_new_offers_a_report_outside_the_investigation() -> None:
+    skill = _read("skills/echolot/SKILL.md")
+    table = skill[skill.index("| the human picks |"):].split("\n\n")[0].splitlines()[2:]
+    picks = [r.split("|")[1].strip() for r in table]
+    check("four choices", picks == ["carry on", "something new", "a new report, outside it",
+                                    "just show the report"], picks)
+    new, outside = table[1], table[2]
+    check("something new asks whether the open one came to something",
+          'echolot hunt --done "<what it came to>"' in new and "`abandoned`" in new, new)
+    check("a new report runs without `--hunt`", "without `--hunt`" in outside, outside)
+
+
+def test_every_run_the_hunt_makes_is_filed_under_it() -> None:
+    """#498: only a run that says `--hunt <n>` is the investigation's, so every
+    `collect` and every `analyze` of traces the hunt texts give carries it."""
+    root = Path(__file__).resolve().parent.parent
+    texts = {"commands/echolot-hunt.md": _read("commands/echolot-hunt.md"),
+             "agents/perf-hunter.md": _read("agents/perf-hunter.md"),
+             "guide/hunt.md": (root / "echolot/guide/hunt.md").read_text(encoding="utf-8"),
+             "plugin echolot-hunt": (root / "plugins/echolot/skills/echolot-hunt/SKILL.md"
+                                     ).read_text(encoding="utf-8")}
+    for name, text in texts.items():
+        runs = re.findall(r"echolot (?:collect|analyze <)[^`\n]*", text)
+        check(f"{name}: each run carries --hunt <n>", runs and all("--hunt <n>" in r for r in runs),
+              runs)
+    brief = [ln.strip() for t in (texts["guide/hunt.md"], texts["plugin echolot-hunt"])
+             for ln in t.splitlines() if ln.strip().startswith("Investigation #<n> is open")]
+    check("the brief tells the loop to pass it", len(brief) == 2 and brief[0] == brief[1]
+          and "pass `--hunt <n>` to every `collect` and `analyze`" in brief[0], brief)
+
+
 def test_the_hunter_works_inside_the_investigation_and_does_not_open_one() -> None:
     hunter = _read("agents/perf-hunter.md")
     check("perf-hunter never opens an investigation", 'echolot hunt "' not in hunter)
     check("or closes one", "echolot hunt --done" not in hunter)
+    # The one `hunt` command it is given only checks its verdict. `--done` in
+    # any position, or a `--verdict` that closes, would close it behind the
+    # main thread's back.
+    calls = re.findall(r"echolot hunt\b[^\n`]*", hunter)
+    check("it is given the check", any("--verdict" in c for c in calls), calls)
+    check("and no `hunt` call in its text closes", all("--done" not in c for c in calls), calls)
+
+
+# --- a complaint with nothing to compare, a question no scenario measures --
+
+def test_a_complaint_with_no_change_named_goes_down_the_branch_for_one_build(
+        tmp_path: Path) -> None:
+    """#538: "the list stutters", the change unknown. The open says what the
+    hunt can answer, the brief carries `Reference: none`, the loop's branch
+    for it has no `compare` between rounds, and a verdict with no reference
+    reads back as the build's hotspots."""
+    (tmp_path / "echolot.yml").write_text(CONFIG, encoding="utf-8")
+    code, text = run(tmp_path, "hunt", "the list stutters when scrolling", "--since", "unknown")
+    check("opened, and said it is one build's answer", code == 0
+          and "the answer is where this build spends its time, not what changed" in text, text)
+    root = Path(__file__).resolve().parent.parent
+    guide = (root / "echolot/guide/hunt.md").read_text(encoding="utf-8")
+    check("the brief has the reference's line", "Reference: <the earlier build's traces, each file by "
+          "name, and which build | none>" in guide, guide)
+    hunter = _read("agents/perf-hunter.md")
+    branch = " ".join(hunter.split("## What the build is set against", 1)[1]
+                      .split("## The protocol", 1)[0].split())
+    check("the branch says what counts as slow, for a launch and for a scroll",
+          "`budget_ms`" in branch and "`window.frames.late` of `count`" in branch, branch)
+    check("and drops compare between rounds", "No `compare` between rounds" in branch
+          and "not with `Reference: none`" in " ".join(hunter.split()), branch)
+    (tmp_path / ".echolot" / "out").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".echolot/out/report.json").write_text(json.dumps(
+        {"detectors": [{"id": "frame_jank", "rows": [{"location": "Self Jank"}]}]}), encoding="utf-8")
+    hunt_mod.record_report(tmp_path, tmp_path / ".echolot" / "out")
+    (tmp_path / "v.json").write_text(json.dumps({"summary": "Late on 3% of frames.", "causes": [{
+        "title": "Rows bound on the main thread", "where": ["List.kt:40"], "confidence": "medium",
+        "evidence": [{"report": 1, "location": "Self Jank"}]}]}), encoding="utf-8")
+    code, text = run(tmp_path, "hunt", "--done", "--verdict", "v.json")
+    check("closed, as set against nothing", code == 0 and "against nothing: no reference" in text, text)
+    code, text = run(tmp_path, "hunt", "--show", "1")
+    check("and shown as where the build spends its time", "medium that it costs this" in text
+          and "changed:    not measured" in text, text)
+
+
+def test_a_question_no_scenario_measures_is_not_hunted_on_the_one_there_is(
+        tmp_path: Path) -> None:
+    """#539: one launch scenario, and a question about scrolling. The hunt
+    holds the words to the one scenario and proposes a new one; naming one
+    the config lacks opens nothing and says the two shapes."""
+    command = " ".join(_read("commands/echolot-hunt.md").split())
+    check("with one scenario the words are still held to it",
+          "With one, the words still have to fit it" in command, command)
+    check("and a journey none measures gets a scenario first, through setup",
+          "propose adding one before anything is recorded, through `/echolot-setup`'s \"Adding a "
+          "scenario\"" in command, command)
+    (tmp_path / "echolot.yml").write_text(CONFIG, encoding="utf-8")
+    code, text = run(tmp_path, "hunt", "the list stutters when scrolling", "--scenario", "feed_scroll")
+    check("--scenario with a name the config lacks: exit 2, nothing opened", code == 2
+          and hunt_mod.load(tmp_path) is None and "Nothing was opened" in text, text)
+    check("and the refusal says the two shapes", "adb shell input swipe" in text
+          and "frame-timing macrobenchmark (`FrameTimingMetric`)" in text, text)
 
 
 # --- help that lists every choice -------------------------------------------
@@ -403,8 +588,16 @@ def _help(verb: str) -> str:
 
 def test_the_help_lists_every_guide_topic_and_every_client() -> None:
     guide = _help("guide")
-    missing = [t for t in guide_topics() if t not in guide]
+    # The report's parts are named by the word after `report-`, in a list of
+    # their own: a row of hyphenated names wraps at a hyphen in argparse and
+    # not in Rich (#854).
+    parts = re.search(r"report-<part> for each part of the report: (.*?) options:", guide)
+    check("guide --help lists the report's parts", parts, guide)
+    named = {f"report-{p.strip()}" for p in parts.group(1).split(",")}
+    missing = [t for t in guide_topics() if t not in guide and t not in named]
     check("guide --help names every topic", not missing, missing)
+    check("and no part that is not a topic", named <= set(guide_topics()),
+          sorted(named - set(guide_topics())))
     # The list itself, between its colon and its dash: `claude` and `agents`
     # also turn up elsewhere in the help, and found anywhere they could leave
     # the list unnoticed (#277).

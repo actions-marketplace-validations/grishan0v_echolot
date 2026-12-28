@@ -5,9 +5,28 @@
 --       No amount of reading the code shows this: there is no slice, no CPU
 --       time and nothing to profile, which is why a cold start can spend
 --       hundreds of milliseconds here with every other detector silent.
--- @param: min_io_wait_ms = 20
+-- @needs: platform_state
+-- @param: min_io_wait_ms = 20 ms — the time a thread has to spend asleep on
+--       a block device in the window, summed, to be a row
+-- @fires: total_ms >= {{min_io_wait_ms}}
 -- @calibrate: min_io_wait_ms = top10(total_ms) * 1.5
 -- @identity: location, thread
+-- @calls: count
+-- @column: location — the thread's name
+-- @column: threads — how many threads of that name the row adds up: the
+--       kernel cuts a name to fifteen characters, and a pool's workers
+--       share one. Their time together is not the window's
+-- @column: count — its sleeps on the disk in the window
+-- @column: total_ms — their time, summed
+-- @column: max_ms — the longest one
+-- @column: thread — `main` or `background`: a worker can carry the process's
+--       name, so whether it is the main thread is said apart
+-- @column: detail — `main` or `background` again, then the kernel functions
+--       it stopped in, when a userdebug kernel names them
+-- @plain_title: Waiting for the disk
+-- @plain_why: Reading or writing a file can put a thread to sleep until the
+--       phone's storage answers.
+-- @plain_clean: No thread slept long waiting for the disk.
 --
 -- The state is `D` — uninterruptible sleep — and `io_wait` is the kernel
 -- saying that this particular sleep was block I/O rather than one of the
@@ -50,9 +69,11 @@
 -- stopped in, and in what order they come, changes from one repeat to the
 -- next, and a name built from them made one thread a different row in each
 -- repeat: merged, a row per variant, each seen once; compared, one row gone
--- and another new.
+-- and another new. `threads` says how many threads of that name the row
+-- adds up (#511).
 SELECT
-    t.thread_name                                   AS location,
+    COALESCE(f.family, t.thread_name)               AS location,
+    COUNT(DISTINCT t.tid)                           AS threads,
     COUNT(*)                                        AS count,
     ROUND(SUM(t.dur) / 1e6, 2)                      AS total_ms,
     ROUND(MAX(t.dur) / 1e6, 2)                      AS max_ms,
@@ -63,12 +84,13 @@ SELECT
                                                     AS detail
 FROM _tstate_win t
 CROSS JOIN _proc p
+-- A thread's name under the fold every detector groups by: a pool's
+-- workers are one row, and `threads` counts them all (#831, #845).
+LEFT JOIN _name_family f ON f.name = t.thread_name
 WHERE t.state IN ('D', 'DK')
   AND t.io_wait = 1
-GROUP BY t.thread_name, t.tid = p.pid
-HAVING SUM(t.dur) >= {{min_io_wait_ms}} * 1000000
-ORDER BY total_ms DESC
-LIMIT 20;
+GROUP BY COALESCE(f.family, t.thread_name), t.tid = p.pid
+ORDER BY total_ms DESC;
 
 -- @intervals
 --
@@ -78,8 +100,29 @@ LIMIT 20;
 SELECT t.ts, t.dur
 FROM _tstate_win t
 CROSS JOIN _proc p
+LEFT JOIN _name_family f ON f.name = t.thread_name
 WHERE t.tid = p.pid
   AND t.state IN ('D', 'DK')
   AND t.io_wait = 1
   AND EXISTS (SELECT 1 FROM _rows r
-              WHERE r.location = t.thread_name AND r.detail LIKE 'main%');
+              WHERE r.location = COALESCE(f.family, t.thread_name)
+                AND r.detail LIKE 'main%');
+
+-- @longest
+--
+-- The longest wait for the disk of each row's threads, main or not as the
+-- row says: `max_ms` is the longest of them, within the window.
+
+SELECT location, thread, ts, dur, tid
+FROM (
+    SELECT r.location, r.thread, t.ts, t.dur, t.tid,
+           ROW_NUMBER() OVER (PARTITION BY r.location, r.thread
+                              ORDER BY t.dur DESC, t.ts) AS k
+    FROM _tstate_win t
+    CROSS JOIN _proc p
+    LEFT JOIN _name_family f ON f.name = t.thread_name
+    JOIN _rows r ON r.location = COALESCE(f.family, t.thread_name)
+                AND r.thread = CASE WHEN t.tid = p.pid THEN 'main' ELSE 'background' END
+    WHERE t.state IN ('D', 'DK') AND t.io_wait = 1 AND t.dur > 0
+)
+WHERE k = 1;

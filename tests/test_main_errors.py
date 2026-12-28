@@ -19,7 +19,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from echolot import recorder  # noqa: E402
-from echolot.main import main, project_of  # noqa: E402
+from echolot import project as project_mod  # noqa: E402
+from echolot.main import main  # noqa: E402
 from tests.support import check  # noqa: E402
 from tests.test_mark_edits import LAUNCHER, manifest, write  # noqa: E402
 
@@ -62,8 +63,14 @@ def _app(root: Path, config: str | None = GUARDED) -> Path:
     return root
 
 
-def test_a_draft_outside_the_project_logs_where_the_command_ran(tmp_path: Path,
-                                                               monkeypatch) -> None:
+def project_of(args: argparse.Namespace) -> Path:
+    return project_mod.resolve(args).folder
+
+
+def test_the_log_goes_to_the_project_the_config_names(tmp_path: Path, monkeypatch) -> None:
+    """The run log follows the project the command works on (#830): a config
+    `-c` names is that project's, a draft in a scratch folder too, and the
+    report `analyze -c` writes goes there as well."""
     project, scratch = tmp_path / "proj", tmp_path / "scratch"
     (project / "build").mkdir(parents=True)
     scratch.mkdir()
@@ -71,15 +78,16 @@ def test_a_draft_outside_the_project_logs_where_the_command_ran(tmp_path: Path,
     (project / "echolot.yml").write_text("project: {package: a}\n", encoding="utf-8")
     monkeypatch.chdir(project)
     args = argparse.Namespace(config="../scratch/draft.yml")
-    check("the draft's directory is no project", project_of(args) == Path.cwd())
+    check("the draft's directory", project_of(args) == scratch.resolve())
     monkeypatch.chdir(project / "build")
     args = argparse.Namespace(config="../echolot.yml")
-    check("while the project's own config, from below it, is",
-          project_of(args) == project.resolve())
+    check("the project's own config, from below it", project_of(args) == project.resolve())
+    args = argparse.Namespace(config="echolot.yml")
+    check("and without -c, the one above", project_of(args) == project.resolve())
     (project / ".git").mkdir()
     monkeypatch.chdir(tmp_path)
     args = argparse.Namespace(config="proj/echolot.yml")
-    check("and so is a project's from beside it", project_of(args) == project.resolve())
+    check("and a project's from beside it", project_of(args) == project.resolve())
 
 
 def test_mark_finds_the_config_under_root_and_refuses_one_named_and_missing(
@@ -111,6 +119,53 @@ def test_mark_apply_json_is_one_document(tmp_path: Path, monkeypatch) -> None:
     data = json.loads(out)
     check("with what was applied in it",
           code == 0 and data["applied"] and data["applied"][0]["markers"], data.get("applied"))
+
+
+def test_mark_c_from_a_subfolder_looks_in_the_config_s_folder(tmp_path: Path,
+                                                                monkeypatch) -> None:
+    """#723: `-c ../echolot.yml` is the project `hunt -c` counts markers in."""
+    _app(tmp_path, "project:\n  package: com.example.app\n")
+    activity = tmp_path / "app/src/main/kotlin/MainActivity.kt"
+    monkeypatch.chdir(tmp_path)
+    code, _, err = _run("mark", "--apply")
+    check("markers applied", code == 0 and "AGENTTMP_" in activity.read_text(), err)
+    (tmp_path / "design-system").mkdir()
+    monkeypatch.chdir(tmp_path / "design-system")
+    code, out, err = _run("mark", "-c", "../echolot.yml", "--remove")
+    check("removed from the config's folder", code == 0
+          and "removed markers from 1 file(s)" in out + err
+          and activity.read_text() == ACTIVITY, out + err)
+    _run("mark", "-c", "../echolot.yml", "--apply")
+    code, out, err = _run("mark", "--remove")
+    check("and without -c, from the project's echolot.yml above (#837)",
+          code == 0 and activity.read_text() == ACTIVITY
+          and "removed markers from 1 file(s)" in out + err, out + err)
+
+
+def test_mark_from_a_subfolder_keeps_to_the_project_s_allowed(tmp_path: Path,
+                                                               monkeypatch) -> None:
+    """#837: from `app/`, the guard is the project's echolot.yml above."""
+    _app(tmp_path)
+    activity = tmp_path / "app/src/main/kotlin/MainActivity.kt"
+    monkeypatch.chdir(tmp_path / "app")
+    code, out, err = _run("mark", "--apply")
+    check("no place outside instrumentation.allowed is marked",
+          "AGENTTMP_" not in activity.read_text() and "not applied" not in err, out + err)
+
+
+def test_mark_works_in_the_checkout_project_root_names(tmp_path: Path, monkeypatch) -> None:
+    """With `project.root`, mark puts markers where `analyze` places rows,
+    and `--remove` takes them out from there (#830)."""
+    checkout = _app(tmp_path / "checkout", config=None)
+    (tmp_path / "perf").mkdir()
+    (tmp_path / "perf/echolot.yml").write_text(
+        "project:\n  package: com.example.app\n  root: ../checkout\n", encoding="utf-8")
+    activity = checkout / "app/src/main/kotlin/MainActivity.kt"
+    monkeypatch.chdir(tmp_path / "perf")
+    code, out, err = _run("mark", "--apply")
+    check("applied in the checkout", code == 0 and "AGENTTMP_" in activity.read_text(), out + err)
+    code, out, err = _run("mark", "--remove")
+    check("and removed from it", code == 0 and activity.read_text() == ACTIVITY, out + err)
 
 
 def test_an_argument_error_is_logged(logged) -> None:

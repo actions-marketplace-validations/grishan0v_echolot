@@ -37,7 +37,7 @@ dependencies = [
     # The version is pinned exactly, and that is a necessity rather than hygiene.
     #
     # The perfetto package carries a manifest with a pinned trace_processor_shell
-    # version (0.57.2 → TP v56.1) and a SHA-256 per architecture. And
+    # version (0.59.1 → TP v59.1) and a SHA-256 per architecture. And
     # trace_processor is not a utility you feed SQL to — it is a vocabulary: the
     # strings 'Running', 'R' and 'binder transaction async' that the detectors
     # match on are invented by it, not by the kernel and not by the app. A
@@ -50,7 +50,7 @@ dependencies = [
     #
     # Raising the version is fine and expected, but deliberately: raise the pin,
     # run `echolot doctor`, and look at what the self-check says.
-    "perfetto==0.57.2",
+    "perfetto==0.59.1",
 
     # No pin needed here: PyYAML reads the config and does not affect trace
     # semantics.
@@ -64,12 +64,11 @@ dependencies = [
     # Worth saying out loud what one line here installs: rich-argparse pulls in
     # rich, and rich pulls in pygments, markdown-it-py and mdurl. Four
     # distributions for help text, against the two this package had, all four
-    # MIT or BSD-2. What they cost at run time is not nothing: `import
-    # echolot.main` imports no rich yet, but every command builds the parser
-    # before it runs, and building it formats the usage through rich-argparse.
-    # After `echolot status`, 43 `rich.*` modules are loaded — some 30 ms of
-    # the first parse on a laptop. pygments and markdown-it are not imported,
-    # by `status` or by `--help`.
+    # MIT or BSD-2. What they cost at run time is paid only when something is
+    # printed: the parser is built with argparse's own formatter and handed
+    # Rich's at the end (#561), so `echolot status` loads no `rich.*` module,
+    # and `--help`, a usage line or an argparse error loads 45 — some 14 ms on
+    # a laptop. pygments and markdown-it are not imported, by `--help` either.
     #
     # The cap is on the major version, not the minor: the formatter class names
     # and `group_name_formatter` are the API this uses, and 1.x keeps them.
@@ -88,8 +87,15 @@ dependencies = [
 #
 # pytest-xdist spreads the suite over the cores when asked to: CI runs
 # `pytest -n auto`, and a plain `pytest` runs in one process as before.
+#
+# diff-cover reads the coverage.xml pytest-cov writes and names the lines a
+# branch changed that no test ran. CI runs it on a pull request's 3.14 leg,
+# and from here a laptop gets the same tool under the same floor. Version 11
+# wants Python 3.11, and the 3.10 leg installs this same list, hence the
+# marker: on 3.10 it is left out rather than failing the install.
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-cov>=7", "pytest-xdist>=3", "ruff>=0.14", "hypothesis>=6.100"]
+dev = ["pytest>=8", "pytest-cov>=7", "pytest-xdist>=3", "ruff>=0.14", "hypothesis>=6.100",
+       "vulture>=2.14", "diff-cover>=11; python_version >= '3.11'"]
 # The documentation site (.github/workflows/docs.yml): the generator and the
 # extension that renders GitHub's callouts, pinned, since zensical is at 0.0.x
 # and moves between releases. Nothing here reaches `pip install echolot`.
@@ -113,6 +119,32 @@ target-version = "py310"
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "W", "B"]
 
+# vulture_whitelist.py is a list of names for vulture, not code: each line is
+# a bare name that vulture counts as used, and nothing imports or runs the
+# file. To ruff every one of those lines is a name that does not exist (F821)
+# in an expression that does nothing (B018), so those two are off there and
+# only there. Every other rule still reads it: a syntax error or a stray
+# import in it is still caught, which leaving the file out would not do (#1066).
+[tool.ruff.lint.per-file-ignores]
+"vulture_whitelist.py" = ["F821", "B018"]
+
+# Code nothing calls (#995). ruff sees a name unused inside one file; vulture
+# looks across the package, so a function the last caller of which went away
+# in another module shows up too.
+#
+# 80% is what CI runs at, and reaches only what cannot be in use: an
+# argument nobody reads, an import, code after a `return`. A function, a
+# class or an attribute nothing names is 60%, since Python can still reach it
+# by name: worth a look by hand now and then, with
+# `vulture --min-confidence 60`, and too noisy to fail a build on.
+# vulture_whitelist.py holds what is used where vulture cannot see it, at
+# either level, each with the reason.
+[tool.vulture]
+paths = ["echolot", "vulture_whitelist.py"]
+min_confidence = 80
+# selftest.py's checks are all named `_`, and these decorators register them.
+ignore_decorators = ["@check", "@logic"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 # A DeprecationWarning attributed to echolot's own code fails the test that
@@ -122,6 +154,18 @@ testpaths = ["tests"]
 # and a deprecation inside a dependency's own code, is reported the way pytest
 # always reports it, in the summary at the end.
 filterwarnings = ["error::DeprecationWarning:echolot.*"]
+# `pinned_output`: a test that holds text committed to the repository — a
+# README sample, a page of docs — to what the pinned perfetto prints, byte
+# for byte. Raising the pin moves it by design, and `python
+# docs/assets/render.py` or an edit of the page puts it right. The canary's
+# leg on Perfetto's main runs these apart from the rest: what they say there
+# is what the next release changes, not a breakage (perfetto-canary.yml).
+# `self_check`: a test that runs the real self-check, where every other test
+# gets a stand-in that passes (`no_self_check` in tests/conftest.py, #491).
+markers = [
+    "pinned_output: holds committed text to what the pinned perfetto prints, byte for byte",
+    "self_check: runs the real self-check, which every other test gets a stand-in for",
+]
 
 [tool.coverage.run]
 source = ["echolot"]
@@ -176,4 +220,13 @@ echolot = [
     # Printed by `echolot guide`: the same knowledge, for clients that have no
     # skill mechanism to install it into.
     "guide/*.md",
+    # What a page for a person is made of (`echolot/pages`): the styles and
+    # the scripts written into every report.html, and its face, Outfit, with
+    # the licence it ships under.
+    "pages/*.css",
+    "pages/*.js",
+    # The words of the pages, one catalog per language (#1368).
+    "pages/locales/*.json",
+    "pages/fonts/*.woff2",
+    "pages/fonts/OFL.txt",
 ]

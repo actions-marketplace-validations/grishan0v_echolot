@@ -1,6 +1,6 @@
 # Determinism
 
-[← Docs index](README.md) · [README](../README.md)
+[← Docs index](README.md) · [README](../README.md) · **English** · [Русский](ru/determinism.md)
 
 The whole premise is that the same trace yields the same answer, run after run.
 Two things make that true rather than aspirational: the parser version is
@@ -17,18 +17,19 @@ echolot doctor
 
   python           3.14.7
   platform         Darwin / x86_64
-  perfetto         0.57.2
+  perfetto         0.59.1
   PyYAML           6.0.3
   rich-argparse    1.8.0
-  trace_processor  v56.1
+  adb              35.0.2-12147458  (/Users/you/Library/Android/sdk/platform-tools/adb)
+  trace_processor  v59.1
 
-  binary: /Users/you/.local/share/perfetto/prebuilts/trace_processor_shell-99227035e8256d46
+  binary: /Users/you/.local/share/perfetto/prebuilts/trace_processor_shell-df38039845244c35
   (the name is a SHA-256 prefix: contents verified on download)
 
 ## The .claude/ layer in this project
 
   10 template files: 10 current
-  installed by echolot 0.17.0, this is 0.17.0
+  installed by echolot 0.24.0, this is 0.24.0
   the layer is current.
 
 ## Self-check on a synthetic trace
@@ -37,29 +38,41 @@ echolot doctor
   ok    the right process is picked, the foreign one is dropped
   ...
 
-All 168 checks passed — the pipeline computes correctly.
+All N checks passed — the pipeline computes correctly.
 ```
 
 `doctor -q` is the same run in three lines — environment, layer verdict,
 self-check tally — plus every failure, with the same exit code. Where Codex is
 used, a fourth line before the tally says whether its sandbox lets echolot
 out. It is for a subagent that has to confirm the environment before it
-starts, a CI step, or anyone piping into `head`; the full output is about ten
-kilobytes of "ok" that a second reader in the same session would pay for
-again.
+starts, a CI step, or anyone piping into `head`; the full output is a line of
+"ok" for every check, tens of kilobytes that a second reader in the same
+session would pay for again.
 
 ```
-echolot 0.17.0 · trace_processor v56.1 · perfetto 0.57.2 · python 3.14.7
+echolot 0.24.0 · trace_processor v59.1 · perfetto 0.59.1 · python 3.14.7
 layer: current (10 files)
-self-check: 168 of 168 passed
+self-check: N of N passed
 ```
+
+`N` is how many checks the installed version runs. Almost every release adds
+some, so these docs do not state the number; `doctor` prints it.
+
+The checks `doctor` runs, and `init` and the start of every hunt with it, are
+the ones whose answer can change from one machine to the next. Each reads a
+trace through this machine's trace_processor — the fixture's report, or a
+trace of its own — or holds something else of the machine: that two runs side
+by side cannot be handed one port, that the package installed here carries the
+files `init` installs and `guide` prints. The checks of echolot's own logic —
+a build script read, `settings.json` merged, the lines `mark` writes — answer
+the same on every machine, so the test suite holds them and `doctor --full`
+adds them to the run.
 
 Exit code 0/1, and 2 on a first run that could not download trace_processor
-(below). No device needed. It takes about fifteen seconds on a laptop,
-most of them spent starting trace_processor, which the self-check does about
-ten times: once for the report every check reads, then again for each check
-that needs a trace or a command of its own. Good both as a CI gate and as the
-agent's first action before entering a loop.
+(below). No device needed. Most of the time goes to trace_processor: once
+for the report most checks read, then once for each check that reads a trace
+of its own. Good both as a CI gate and as the agent's first action before
+entering a loop.
 
 Two cases end without a tally. Both exit 1 and go into the run log as a
 self-check that did not run — no checks, and one entry under `failed` — so
@@ -143,7 +156,8 @@ out loud, so: it is generated, and it is the same every run.
 picks the examples from a fixed hash of the test rather than from a random
 seed, and `database=None`, which stops a machine remembering a failure the
 next machine has never seen. Two people on two laptops and the runner all
-explore the same inputs, and a red run is reproducible from the diff.
+explore the same inputs on the same hypothesis release, and a red run is
+reproducible from the diff.
 
 That pin buys repeatability and it costs coverage, in a way worth knowing
 before writing one of these. A fixed set of examples is a fixed set of blind
@@ -156,6 +170,15 @@ draws: the `Config.get` test for a path that runs past a leaf gets such a path
 each time. The strategy is also weighted to reach it: the table tests draw `|`
 from an alphabet of their own, because one character in a million turns up in
 some runs and not others.
+
+What a test draws is not fixed by the test alone. Hypothesis also draws the
+literals of echolot's own modules, so a change that adds a string anywhere in
+`echolot/` can move what a test here draws and turn it red on every run of that
+change, with the test and the code it covers untouched: three pull requests met
+`project.a` in the `Config.get` read-back test that way (#1053). And each
+hypothesis release reads the hash its own way: the 3.10 leg is held at the last
+release that installs there and explores other inputs than the 3.14 leg. Both
+are reasons for the rule above, not exceptions to it.
 
 ## The demo app
 
@@ -181,7 +204,8 @@ the Runs column have something to say. The sources sit where the contention
 slice says the lock is taken and waited for, so the lock's row gets its
 "In the code" cell.
 
-The README's sample report is what `analyze` prints for it, and
+The sample report in [Analysing](analysing.md#an-example-report) is what
+`analyze` prints for it, and
 `tests/test_doc_samples.py` holds the two together character for character.
 A change to a detector or to the renderer that moves the sample fails that
 test, and `python docs/assets/render.py` writes the sample again.
@@ -192,8 +216,8 @@ fixture only.
 
 ## What the detectors were checked against
 
-The detectors were validated against a synthetic trace — 168 checks inside
-`doctor`, one per claim — and against live traces from Android 14 (emulator) and Android 13
+The detectors were validated against a synthetic trace — one check inside
+`doctor` per claim — and against live traces from Android 14 (emulator) and Android 13
 (Galaxy A51). The naming masks for GC, locks and binder were narrowed against
 those real traces, and every narrowing is pinned by a check.
 
@@ -221,7 +245,7 @@ counted as warm. Both headers say what those starts showed.
 
 ## Why the trace_processor version is pinned
 
-`pyproject.toml` holds `perfetto==0.57.2`, and that is not hygiene.
+`pyproject.toml` holds `perfetto==0.59.1`, and that is not hygiene.
 
 `trace_processor` is not a utility you feed SQL to — it is a **vocabulary**.
 The strings the detectors match on are invented by it:
@@ -258,9 +282,9 @@ fetches the build the manifest names for this OS and CPU, once, and says so on
 stderr before it starts:
 
 ```
-[i] trace_processor v56.1 is not on this machine yet — downloading it once, 13.4 MB, the build the perfetto package pins:
-      from https://commondatastorage.googleapis.com/perfetto-luci-artifacts/v56.1/mac-amd64/trace_processor_shell
-      into /Users/you/.local/share/perfetto/prebuilts/trace_processor_shell-99227035e8256d46
+[i] trace_processor v59.1 is not on this machine yet — downloading it once, 15.7 MB, the build the perfetto package pins:
+      from https://commondatastorage.googleapis.com/perfetto-luci-artifacts/v59.1/mac-amd64/trace_processor_shell
+      into /Users/you/.local/share/perfetto/prebuilts/trace_processor_shell-df38039845244c35
 ```
 
 stdout stays the command's result, so the first `names --json` is JSON like
@@ -268,7 +292,7 @@ any other. The fetching is perfetto's own: `curl` downloads the file under a
 temporary name beside the pinned one, and perfetto checks it against the
 SHA-256 in the manifest before giving it the pinned name. That name ends in
 the first sixteen hex digits of the hash, and it is how the file is trusted
-from then on without being hashed again. The size is 10 to 14 MB, depending
+from then on without being hashed again. The size is 11 to 16 MB, depending
 on the platform. `echolot --version` names the pinned version without
 downloading anything.
 
@@ -277,11 +301,11 @@ temporary name is removed, and the command ends with exit 2 and one error that
 names the cause and the ways round it:
 
 ```
-error: trace_processor v56.1 could not be downloaded: curl exited with status 6 — the server's name did not resolve.
+error: trace_processor v59.1 could not be downloaded: curl exited with status 6 — the server's name did not resolve.
   Every trace is read with it, so nothing that opens one can run until it is here. Any one of these puts it in place:
   - a network that reaches commondatastorage.googleapis.com. Behind a proxy, export HTTPS_PROXY — curl honours it — and run this again;
   - curl, installed and on PATH: the download runs through it;
-  - offline, a copy of ~/.local/share/perfetto/prebuilts/trace_processor_shell-99227035e8256d46 from a machine with the same OS and CPU (mac-amd64) that already has it, put at /Users/you/.local/share/perfetto/prebuilts/trace_processor_shell-99227035e8256d46. Keep the name: it carries the hash of the contents, and a file under any other name is not looked at.
+  - offline, a copy of ~/.local/share/perfetto/prebuilts/trace_processor_shell-df38039845244c35 from a machine with the same OS and CPU (mac-amd64) that already has it, put at /Users/you/.local/share/perfetto/prebuilts/trace_processor_shell-df38039845244c35. Keep the name: it carries the hash of the contents, and a file under any other name is not looked at.
 ```
 
 - **Behind a proxy.** curl takes `HTTPS_PROXY` from the environment. Export it
@@ -314,6 +338,37 @@ raise the pin → echolot doctor → the checks either pass
 The TP version is also written into `report.json`. When numbers diverge between
 two reports, the first question is whether anything underneath changed, and the
 field answers it immediately instead of after an hour of digging.
+
+### Notice before the bump
+
+The fixture makes a bump reviewable. It does not say when one is due, or what
+it will cost before somebody makes it. `.github/workflows/perfetto-canary.yml`
+does that every Tuesday. It installs echolot as CI does, replaces the pinned
+perfetto with the newest one on PyPI — and with it the `trace_processor` that
+package's manifest names — and runs three things there: `doctor`, the
+fixture's report compared value by value with the one the pin writes, and the
+whole test suite. The run's summary puts the two versions side by side, names
+the checks and tests that fail, and lists the report values that moved.
+
+A red run is the notice; GitHub mails it to whoever last edited the schedule.
+The pin itself is not touched: the canary opens no pull request and proposes
+nothing. Started by hand (Actions → perfetto-canary → Run workflow), it takes
+a version to try instead of the newest — a version known to differ is how to
+see that it still names what fails.
+
+Until a release reaches PyPI, the newest package there is the pin, and that
+leg learns nothing. A second leg asks the same three questions of Perfetto's
+`main`: the pinned package with the `trace_processor` Perfetto's CI built from
+the newest commit it built for Linux, fetched from Perfetto's artifact storage
+(`perfetto-luci-artifacts/<commit>/linux-amd64/`). Its summary names the
+commit. `main` differs from the pin for good, so that leg splits what it
+finds in two. Text held byte for byte to what the pin prints — the README's
+sample, the pages of docs that quote the tool; the tests that hold it are
+marked `pinned_output` — and the fixture's report, value by value, are
+listed under "What the next release changes" and fail nothing: at the bump,
+`python docs/assets/render.py` or an edit of the page puts them right. A
+breakage turns the leg red: `doctor` failing, a report that cannot be
+built, any other test failing. Read the summary before raising the pin.
 
 ### Your own binary
 
@@ -349,7 +404,7 @@ itself, marks the row, and names the source under the path:
 `doctor -q` puts the same on its first line:
 
 ```
-echolot 0.17.0 · trace_processor … (custom binary from toolchain.tp_binary in local.yml) · …
+echolot 0.24.0 · trace_processor … (custom binary from toolchain.tp_binary in local.yml) · …
 ```
 
 and the footer under the findings in `report.md` reads:
@@ -373,12 +428,26 @@ of a custom binary, `null` for the pinned one.
 - **A binary of your own bypasses it entirely**, whichever way it came in.
   Which is why the report records what actually ran, and who asked for it,
   rather than what was supposed to.
+- **A report keeps the build it was read with, and a bump does not read it
+  again.** A baseline written before the pin moves and a report after it are
+  read in two vocabularies: the demo's startup moved 20 ms between v59.1 and
+  a build of Perfetto's `main` with nothing in the app changed. `compare`
+  reads `toolchain.trace_processor` and `toolchain.source` from both sides,
+  says when the builds differ (`trace-processor`) and gives no row a verdict
+  until both sides' traces are analyzed with one — see
+  [Which echolot wrote each](compare.md#which-echolot-wrote-each).
 
 ## Where determinism ends
 
 Steps `collect` and `analyze` contain no model at all. The model enters only
 when reading the report and deciding where to dig, and only with already
 compressed data.
+
+One step of `analyze` draws at random, and draws the same every time: whether
+a set's runs drift from the first to the last is the set's own order placed
+among a thousand orders of its runs, and those come from a fixed seed (see
+[Runs that drift](analysing.md#runs-that-drift-from-the-first-to-the-last)).
+The same report gives the same `p` on every machine.
 
 That is also what makes the tool useful without any AI: the same CLI hangs in
 CI and catches regressions for zero tokens.

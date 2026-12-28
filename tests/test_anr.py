@@ -1212,3 +1212,369 @@ def test_a_state_with_no_rule_is_not_mistaken_for_an_idle_one():
     check("the unreadable one is kept", "main" in left, left)
     check("while a pool thread waiting to be given work still is",
           "Worker-1" not in left, left)
+
+
+# --- the dump's own threads, and calls in progress (#528, #589) --------------
+
+# Every SIGQUIT dump has a runnable `Signal Catcher` writing it, and any app on
+# the platform's `HttpURLConnection` has okio's watchdog waiting for a timeout.
+DUMPERS = """\
+# Application: com.example.app
+
+main (native):tid=1 systid=1001
+       at android.os.MessageQueue.nativePollOnce(Native method)
+       at android.os.Looper.loop(Looper.java:294)
+       at android.app.ActivityThread.main(ActivityThread.java:8177)
+
+Signal Catcher (runnable):tid=6 systid=1006
+#00 pc 0x5b4c10 libart.so (art::DumpNativeStack + 104) (BuildId: aa)
+#01 pc 0x6b3a2c libart.so (art::Runtime::DumpForSigQuit + 72) (BuildId: aa)
+#02 pc 0x6c1a3c libart.so (art::SignalCatcher::HandleSigQuit + 1388) (BuildId: aa)
+#03 pc 0x6c0b1c libart.so (art::SignalCatcher::Run + 252) (BuildId: aa)
+
+Okio Watchdog (waiting):tid=30 systid=1030
+       at java.lang.Object.wait(Native method)
+       at java.lang.Object.wait(Object.java:442)
+       at com.android.okhttp.okio.AsyncTimeout.awaitTimeout(AsyncTimeout.java:313)
+       at com.android.okhttp.okio.AsyncTimeout.access$000(AsyncTimeout.java:42)
+       at com.android.okhttp.okio.AsyncTimeout$Watchdog.run(AsyncTimeout.java:288)
+
+Okio Watchdog (native):tid=31 systid=1031
+       at java.net.PlainSocketImpl.socketClose0(Native method)
+       at java.net.Socket.close(Socket.java:1470)
+       at com.android.okhttp.okio.Okio$3.timedOut(Okio.java:233)
+       at com.android.okhttp.okio.AsyncTimeout$Watchdog.run(AsyncTimeout.java:286)
+
+Worker-1 (runnable):tid=9 systid=1009
+       at com.example.app.work.Sync.run(Sync.kt:19)
+"""
+
+
+def test_the_thread_writing_the_dump_and_an_idle_watchdog_are_struck_out():
+    rep = anr.parse(DUMPERS)
+    by_tid = rep.by_tid()
+    check("the Signal Catcher in HandleSigQuit is the dump being written",
+          anr.idle_reason(by_tid["6"]) is not None, anr.idle_reason(by_tid["6"]))
+    check("okio's watchdog waiting for a timeout is idle",
+          anr.idle_reason(by_tid["30"]) == "library idle loop",
+          anr.idle_reason(by_tid["30"]))
+    check("a watchdog that fired is still listed",
+          anr.idle_reason(by_tid["31"]) is None, anr.idle_reason(by_tid["31"]))
+    check("and a runnable app thread too",
+          anr.idle_reason(by_tid["9"]) is None, anr.idle_reason(by_tid["9"]))
+    text = anr.render(rep)
+    doing = text.split("## Threads that were doing something", 1)[1]
+    check("neither of the first two is under doing something",
+          "Signal Catcher" not in doing and "tid=30" not in doing
+          and doing.count("Okio Watchdog") == 1, doing)
+
+
+def test_a_runnable_thread_is_still_never_idle_off_the_dump_writers_stack():
+    """`SignalCatcher::Run` alone is the catcher between signals; runnable,
+    it is doing something this reader cannot name, and it stays listed."""
+    other = DUMPERS.replace(
+        "#01 pc 0x6b3a2c libart.so (art::Runtime::DumpForSigQuit + 72) (BuildId: aa)\n", ""
+    ).replace("art::SignalCatcher::HandleSigQuit", "art::SignalCatcher::WaitForSignal")
+    thread = anr.parse(other).by_tid()["6"]
+    check("not struck out", anr.idle_reason(thread) is None, anr.idle_reason(thread))
+
+
+TLS_TOP = """\
+# Application: com.example.app
+
+DefaultDispatcher-worker-3 (native):tid=31 systid=4300
+#00 pc 0x00000000000c1d2e /apex/com.android.runtime/lib64/bionic/libc.so (__ppoll+8)
+#01 pc 0x00000000000b2c3d /apex/com.android.runtime/lib64/bionic/libc.so (poll+92)
+       at java.net.SocketInputStream.socketRead0(Native method)
+       at java.net.SocketInputStream.socketRead(SocketInputStream.java:118)
+       at java.net.SocketInputStream.read(SocketInputStream.java:173)
+       at com.android.org.conscrypt.ConscryptEngineSocket$SSLInputStream.readFromSocket(ConscryptEngineSocket.java:1015)
+       at com.android.org.conscrypt.ConscryptEngineSocket.doHandshake(ConscryptEngineSocket.java:244)
+       at com.android.org.conscrypt.ConscryptEngineSocket.startHandshake(ConscryptEngineSocket.java:226)
+       at okhttp3.internal.connection.ConnectPlan.connectTls(ConnectPlan.kt:346)
+       at okhttp3.internal.connection.ConnectPlan.connectTlsEtc(ConnectPlan.kt:201)
+       at okhttp3.internal.connection.FastFallbackExchangeFinder.find(FastFallbackExchangeFinder.kt:78)
+       at okhttp3.internal.connection.RealCall.initExchange$okhttp(RealCall.kt:275)
+       at okhttp3.internal.connection.ConnectInterceptor.intercept(ConnectInterceptor.kt:32)
+       at okhttp3.internal.http.RealInterceptorChain.proceed(RealInterceptorChain.kt:126)
+"""
+
+CUT_WORKER = TLS_TOP + "       ... frames omitted ...\n"
+
+LIBRARY_CALLER = TLS_TOP + """\
+       at okhttp3.internal.connection.RealCall.getResponseWithInterceptorChain$okhttp(RealCall.kt:203)
+       at okhttp3.internal.connection.RealCall.execute(RealCall.kt:154)
+       at com.vendor.sdk.upload.Uploader.send(Uploader.kt:88)
+       at com.vendor.sdk.upload.Uploader$run$1.invoke(Uploader.kt:40)
+"""
+
+APP_CALLER = TLS_TOP + """\
+       at com.example.app.net.HeaderInterceptor.intercept(HeaderInterceptor.kt:20)
+       at okhttp3.internal.http.RealInterceptorChain.proceed(RealInterceptorChain.kt:126)
+       at okhttp3.internal.connection.RealCall.getResponseWithInterceptorChain$okhttp(RealCall.kt:203)
+       at okhttp3.internal.connection.RealCall.execute(RealCall.kt:154)
+       at com.example.app.data.Repo.load(Repo.kt:30)
+"""
+
+# What stays idle on the same read path: a selector loop under OkHttp's task
+# runner, and the HTTP/2 reader that waits in `socketRead0` for as long as a
+# connection is open.
+NETWORK_IDLE = """\
+# Application: com.example.app
+
+OkHttp TaskRunner (native):tid=40 systid=4400
+#00 pc 0x00000000000a1b2c /apex/com.android.runtime/lib64/bionic/libc.so (__epoll_pwait+8)
+       at sun.nio.ch.EPollArrayWrapper.epollWait(Native method)
+       at java.nio.channels.Selector.select(Selector.java:100)
+       at okhttp3.internal.concurrent.TaskRunner$runnable$1.run(TaskRunner.kt:58)
+       at java.lang.Thread.run(Thread.java:1012)
+
+OkHttp example.com (native):tid=41 systid=4401
+#00 pc 0x00000000000c1d2e /apex/com.android.runtime/lib64/bionic/libc.so (__ppoll+8)
+       at java.net.SocketInputStream.socketRead0(Native method)
+       at java.net.SocketInputStream.read(SocketInputStream.java:173)
+       at okio.InputStreamSource.read(JvmOkio.kt:93)
+       at okio.RealBufferedSource.require(RealBufferedSource.kt:211)
+       at okhttp3.internal.http2.Http2Reader.nextFrame(Http2Reader.kt:89)
+       at okhttp3.internal.http2.Http2Connection$ReaderRunnable.invoke(Http2Connection.kt:618)
+       at java.lang.Thread.run(Thread.java:1012)
+"""
+
+
+def test_a_thread_in_the_middle_of_an_http_call_was_doing_something(tmp_path):
+    root = tmp_path / "checkout"
+    for rel in ("app/src/main/java/com/example/app/net/HeaderInterceptor.kt",
+                "app/src/main/java/com/example/app/data/Repo.kt"):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"package {'.'.join(rel.split('/')[4:-1])}\n\nclass X\n",
+                        encoding="utf-8")
+    for name, text in (("cut", CUT_WORKER), ("library", LIBRARY_CALLER),
+                       ("app", APP_CALLER)):
+        rep = anr.parse(text)
+        code = anr.locate(rep, root)
+        out = anr.render(rep, code)
+        check(f"{name}: listed as doing something",
+              "0 doing something" not in out
+              and "**DefaultDispatcher-worker-3**" in out, out)
+    cut = anr.parse(CUT_WORKER)
+    worker = cut.threads[0]
+    check("the cut is read as one", worker.cut == 14 and not worker.unread,
+          (worker.cut, worker.unread))
+    out = anr.render(cut)
+    check("and said of the thread", "stack cut after 14 frames" in out, out)
+    check("not counted as a line nothing read",
+          "neither frames nor a lock note" not in out, out)
+    check("and the platform-only verdict says the cut may hide the app",
+          "Unless it is below a cut" in out, out)
+    check("the json carries it", anr.summary(cut)["working"][0]["cut"] == 14,
+          anr.summary(cut)["working"])
+    whole = anr.parse(APP_CALLER).threads[0]
+    check("a whole stack has no cut", whole.cut is None, whole.cut)
+
+
+def test_the_idle_loops_on_the_same_read_path_are_still_struck_out():
+    by_tid = anr.parse(NETWORK_IDLE).by_tid()
+    check("a selector loop under the task runner",
+          anr.idle_reason(by_tid["40"]) is not None, anr.idle_reason(by_tid["40"]))
+    check("the HTTP/2 reader in socketRead0",
+          anr.idle_reason(by_tid["41"]) == "waiting on a descriptor",
+          anr.idle_reason(by_tid["41"]))
+
+
+def test_a_cut_stack_is_not_struck_out_by_a_native_mask_alone():
+    """Below the cut may be the app's frames, which a native mask asks about."""
+    cut = NETWORK_IDLE.split("OkHttp example.com", 1)[0] + (
+        "OkHttp example.com (native):tid=41 systid=4401\n"
+        "#00 pc 0x00000000000c1d2e /apex/com.android.runtime/lib64/bionic/libc.so (__ppoll+8)\n"
+        "       at java.net.SocketInputStream.socketRead0(Native method)\n"
+        "       ... frames omitted ...\n")
+    by_tid = anr.parse(cut).by_tid()
+    check("kept", anr.idle_reason(by_tid["41"]) is None, anr.idle_reason(by_tid["41"]))
+    check("while a managed mask above a cut still strikes out",
+          anr.idle_reason(anr.parse(NETWORK_IDLE.replace(
+              "       at java.lang.Thread.run(Thread.java:1012)\n\nOkHttp example.com",
+              "       ... frames omitted ...\n\nOkHttp example.com")).by_tid()["40"])
+          is not None)
+
+
+# --- the main thread under a native unwinder's format (#587) -----------------
+
+HEAD_LINES = "# Crashlytics -\n# Application: com.example.app\n# Version: 1.2.0 (120)\n\n"
+
+MAIN_NAMED_AFTER_PROCESS = HEAD_LINES + """\
+com.example.app (native):tid=1 systid=4242
+#00 pc 0x00000000000a1b2c /apex/com.android.runtime/lib64/bionic/libc.so (__epoll_pwait+8)
+#01 pc 0x0000000000012345 /system/lib64/libutils.so (android::Looper::pollOnce(int, int*, int*, void**)+180)
+       at android.os.MessageQueue.nativePollOnce(Native method)
+       at android.os.MessageQueue.next(MessageQueue.java:335)
+       at android.os.Looper.loopOnce(Looper.java:162)
+       at android.os.Looper.loop(Looper.java:294)
+       at android.app.ActivityThread.main(ActivityThread.java:8177)
+       at java.lang.reflect.Method.invoke(Native method)
+       at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:552)
+       at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:971)
+"""
+
+CONTROL_MAIN = MAIN_NAMED_AFTER_PROCESS.replace("com.example.app (native)", "main (native)")
+
+MAIN_NATIVE_POLLONCE_ONLY = HEAD_LINES + """\
+main (native):tid=1 systid=4242
+#00 pc 0x00000000000a1b2c /apex/com.android.runtime/lib64/bionic/libc.so (__epoll_pwait+8)
+#01 pc 0x0000000000012345 /system/lib64/libutils.so (android::Looper::pollOnce(int, int*, int*, void**)+180)
+#02 pc 0x0000000000023456 /system/lib64/libandroid_runtime.so (android::android_os_MessageQueue_nativePollOnce(_JNIEnv*, _jobject*, long, int)+44)
+       at android.os.MessageQueue.nextLegacy(MessageQueue.java)
+       at android.os.MessageQueue.next(MessageQueue.java)
+       at android.os.Looper.loopOnce(Looper.java)
+       at android.os.Looper.loop(Looper.java)
+       at android.app.ActivityThread.main(ActivityThread.java)
+       at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java)
+       at com.android.internal.os.ZygoteInit.main(ZygoteInit.java)
+"""
+
+MAIN_UNWINDER_FORMAT = HEAD_LINES + """\
+com.example.app (native):tid=1 systid=4242
+#00 pc 0x0000000000091a2c /apex/com.android.runtime/lib64/bionic/libc.so (syscall+28)
+#01 pc 0x0000000000095b3c /apex/com.android.runtime/lib64/bionic/libc.so (__futex_wait_ex(void volatile*, bool, int, bool, timespec const*)+144)
+#02 pc 0x00000000000f1c4d /apex/com.android.runtime/lib64/bionic/libc.so (pthread_cond_timedwait+136)
+#03 pc 0x00000000000a2d5e /system/lib64/libunwindstack.so (unwindstack::ThreadEntry::Wait(unwindstack::WaitType, int)+108)
+#04 pc 0x00000000000a3e6f /system/lib64/libunwindstack.so (unwindstack::SignalHandler(int, siginfo*, void*)+52)
+#05 pc 0x0000000000091a2c /apex/com.android.runtime/lib64/bionic/libc.so (syscall+28)
+#06 pc 0x0000000000204394 /apex/com.android.art/lib64/libart.so (art::ConditionVariable::WaitHoldingLocks(art::Thread*)+140)
+#07 pc 0x000000000066343c /apex/com.android.art/lib64/libart.so (artJniMethodEnd+128)
+#08 pc 0x000000000072e92c /apex/com.android.art/lib64/libart.so (art_jni_method_end+12)
+#09 pc 0x0000000000412f00 /apex/com.android.art/lib64/libart.so (art_jni_trampoline+112)
+       at android.os.MessageQueue.nextLegacy(Unknown Source)
+       at android.os.MessageQueue.next(Unknown Source)
+       at android.os.Looper.loopOnce(Unknown Source)
+       at android.os.Looper.loop(Unknown Source)
+       at android.app.ActivityThread.main(Unknown Source)
+#10 pc 0x0000000000221a00 /apex/com.android.art/lib64/libart.so (art_quick_invoke_static_stub+640)
+"""
+
+MAIN_UNWINDER_FORMAT_NAMED_MAIN = MAIN_UNWINDER_FORMAT.replace(
+    "com.example.app (native)", "main (native)")
+
+
+@pytest.mark.parametrize("text", [
+    MAIN_NAMED_AFTER_PROCESS, MAIN_NATIVE_POLLONCE_ONLY,
+    MAIN_UNWINDER_FORMAT, MAIN_UNWINDER_FORMAT_NAMED_MAIN, CONTROL_MAIN,
+], ids=["named-after-process", "native-pollonce-only", "unwinder-format",
+        "unwinder-format-named-main", "control-main"])
+def test_the_main_thread_is_found_by_its_stack_and_read_as_idle(text):
+    rep = anr.parse(text)
+    check("there is a main thread", rep.main is rep.threads[0], rep.main)
+    out = anr.render(rep)
+    check("with its section", "## The main thread" in out, out)
+    check("saying it was idle", "It was **idle**" in out, out)
+    check("and nothing doing something",
+          "— 0 doing something, 1 idle" in out
+          and "## Threads that were doing something" not in out, out)
+    check("nor a gap about the main thread", "What the main thread" not in out, out)
+    got = anr.summary(rep)
+    check("json: idle at the looper", got["main"]["idle"] == "looper idle", got["main"])
+
+
+def test_a_main_thread_under_another_name_keeps_that_name():
+    out = anr.render(anr.parse(MAIN_UNWINDER_FORMAT))
+    check("the name the file gave it, called the main thread",
+          "**com.example.app** is the main thread" in out, out)
+    check("and the control says nothing of the kind",
+          "is the main thread" not in anr.render(anr.parse(CONTROL_MAIN)))
+
+
+def test_the_unwinders_own_frames_decide_no_mask():
+    thread = anr.parse(MAIN_UNWINDER_FORMAT).threads[0]
+    check("five frames of taking the dump", thread.dumping == 5, thread.dumping)
+    check("and ten above the top managed frame", thread.above == 10, thread.above)
+    worker = MAIN_UNWINDER_FORMAT.replace("com.example.app (native)", "Worker-1 (native)") \
+        .replace("android.os.MessageQueue.nextLegacy", "com.vendor.sdk.Upload.send") \
+        .replace("android.app.ActivityThread.main", "java.lang.Thread.run")
+    rep = anr.parse(worker)
+    check("a worker in that format is not asleep on the unwinder's futex",
+          anr.idle_reason(rep.threads[0], rep.ownership) is None,
+          anr.idle_reason(rep.threads[0], rep.ownership))
+
+
+def test_a_file_without_a_main_thread_says_so():
+    only = HEAD_LINES + """\
+DefaultDispatcher-worker-3 (waiting):tid=31 systid=4300
+       at jdk.internal.misc.Unsafe.park(Native method)
+       at com.example.app.data.Repo.load(Repo.kt:30)
+"""
+    rep = anr.parse(only)
+    check("no main thread", rep.main is None, rep.main)
+    check("and the report says it is not in the file",
+          "What the main thread was doing" in anr.render(rep), anr.render(rep))
+
+
+def test_a_main_thread_in_that_format_running_the_apps_code_is_busy():
+    busy = MAIN_UNWINDER_FORMAT.replace(
+        "       at android.os.MessageQueue.nextLegacy(Unknown Source)\n"
+        "       at android.os.MessageQueue.next(Unknown Source)\n",
+        "       at com.example.app.ui.Home.render(Home.kt:42)\n"
+        "       at android.os.Handler.dispatchMessage(Unknown Source)\n")
+    rep = anr.parse(busy)
+    check("still the main thread", rep.main is rep.threads[0], rep.main)
+    check("and not idle", anr.idle_reason(rep.main, rep.ownership) is None,
+          anr.idle_reason(rep.main, rep.ownership))
+    check("the report says what it stood on",
+          "It was **idle**" not in anr.render(rep), anr.render(rep))
+
+
+# --- a main thread in a platform binder call (#588) --------------------------
+
+MAIN_IN_JOBSCHEDULER_ACK = HEAD_LINES + """\
+main (native):tid=1 systid=4242
+#00 pc 0x00000000000b1c2d /apex/com.android.runtime/lib64/bionic/libc.so (__ioctl+12)
+#01 pc 0x00000000000a2b3c /apex/com.android.runtime/lib64/bionic/libc.so (ioctl+156)
+#02 pc 0x0000000000056789 /system/lib64/libbinder.so (android::IPCThreadState::transact(int, unsigned int, android::Parcel const&, android::Parcel*, unsigned int)+340)
+       at android.os.BinderProxy.transactNative(Native method)
+       at android.os.BinderProxy.transact(BinderProxy.java:639)
+       at android.app.job.IJobCallback$Stub$Proxy.acknowledgeStopMessage(IJobCallback.java:456)
+       at android.app.job.JobServiceEngine$JobHandler.ackStopMessage(JobServiceEngine.java:355)
+       at android.app.job.JobServiceEngine$JobHandler.handleMessage(JobServiceEngine.java:180)
+       at android.os.Handler.dispatchMessage(Handler.java:106)
+       at android.os.Looper.loopOnce(Looper.java:222)
+       at android.os.Looper.loop(Looper.java:314)
+       at android.app.ActivityThread.main(ActivityThread.java:8716)
+       at java.lang.reflect.Method.invoke(Native method)
+       at com.android.internal.os.RuntimeInit$MethodAndArgsCaller.run(RuntimeInit.java:565)
+       at com.android.internal.os.ZygoteInit.main(ZygoteInit.java:1081)
+"""
+
+
+def test_a_main_thread_in_a_binder_call_shows_the_call_and_who_made_it():
+    rep = anr.parse(MAIN_IN_JOBSCHEDULER_ACK)
+    stack = anr.summary(rep)["main"]["stack"]
+    check("the proxy that names the call",
+          any("IJobCallback$Stub$Proxy.acknowledgeStopMessage" in f for f in stack), stack)
+    check("and the frame that made it",
+          any("JobServiceEngine$JobHandler.ackStopMessage" in f for f in stack), stack)
+    out = anr.render(rep)
+    check("the markdown has the job-service lead",
+          "a JobScheduler job had stopped" in out and "WorkManager or JobService" in out, out)
+    check("after the platform verdict, not instead of it",
+          out.index("no line of yours to open") < out.index("a JobScheduler job had stopped"),
+          out)
+    leads = anr.summary(rep)["leads"]
+    check("json: the lead", leads and leads[0]["thread"] == "main"
+          and "ackStopMessage" in leads[0]["frame"], leads)
+
+
+def test_a_binder_call_without_a_proxy_keeps_the_frame_below_the_plumbing():
+    frames = ["android.os.BinderProxy.transactNative(Native method)",
+              "android.os.BinderProxy.transact(BinderProxy.java:639)",
+              "android.content.ContentResolver.query(ContentResolver.java:1200)",
+              "android.os.Looper.loop(Looper.java:314)"]
+    check("the first frame below", anr._binder_call(frames) == [frames[2]],
+          anr._binder_call(frames))
+    check("nothing for a stack that is no binder call",
+          anr._binder_call(["android.os.MessageQueue.nativePollOnce(Native method)"]) == [])
+
+
+def test_an_idle_main_thread_is_unchanged_by_the_binder_rule():
+    rep = anr.parse(IDLE_MAIN)
+    check("still idle", anr.summary(rep)["main"]["idle"] == "looper idle",
+          anr.summary(rep)["main"])
+    check("and no lead", anr.summary(rep)["leads"] == [], anr.summary(rep)["leads"])

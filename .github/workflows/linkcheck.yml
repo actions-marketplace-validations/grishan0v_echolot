@@ -16,6 +16,7 @@ on:
     branches: [main]
     paths:
       - "README.md"
+      - "README.*.md"
       - "SECURITY.md"
       - "CONTRIBUTING.md"
       - "docs/**/*.md"
@@ -25,6 +26,7 @@ on:
     branches: [main]
     paths:
       - "README.md"
+      - "README.*.md"
       - "SECURITY.md"
       - "CONTRIBUTING.md"
       - "docs/**/*.md"
@@ -38,9 +40,12 @@ permissions:
   contents: read
 
 # A second push to the same PR makes the first run pointless.
+# On main every commit keeps its own run to the end: a merge that cancelled
+# the one before it left that commit with no result and the badge reading
+# "failing" (cancelled is shown as failed).
 concurrency:
-  group: linkcheck-${{ github.ref }}
-  cancel-in-progress: true
+  group: linkcheck-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   linkcheck:
@@ -48,6 +53,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
 
       # lychee.toml carries the exclude list — the shields.io badges, PyPI's
       # account pages behind a login, the README's pictures on
@@ -64,7 +71,10 @@ jobs:
             --config lychee.toml
             --no-progress
             README.md
+            "README.*.md"
             SECURITY.md
             CONTRIBUTING.md
             "docs/**/*.md"
           fail: true
+          # The release copilot-setup-steps.yml downloads for scripts/check.sh.
+          lycheeVersion: v0.24.2

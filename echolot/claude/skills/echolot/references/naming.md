@@ -68,6 +68,12 @@ so a contention row is an address, not a string to grep for. When ART did not
 know the owner's method it leaves out ` at <frame>` — about one slice in fifty
 on real cold starts — and the row is placed by the waiter alone.
 
+A thread's row is grouped from all its waits, and its evidence is the longest
+wait of the second shape when it has one: `max_ms` can be a longer wait of the
+first shape. A row of the first shape alone adds what the trace knows of the
+moment: `… (owner tid: 30788) · owner DefaultDispatcher-worker-3 in
+<the owner's open slice> · waiting in <the slice the wait sat in>`.
+
 Everything else shaped `Lock contention on <something> lock` is a
 **runtime-internal lock** with no application code behind it:
 
@@ -115,6 +121,23 @@ the fifteenth character arrives as **one** name, so every
 `DefaultDispatcher-worker-N` is a single `DefaultDispatch` row. One whose
 digits fall inside the cut stays several — `arch_disk_io_0` … `arch_disk_io_3`
 are four rows and one pool.
+
+A number before the cut moves it: a wider one leaves less of what follows.
+The binder thread `HwBinder:1234_1` of a four-digit pid is `HwBinder:12345_`
+under a five-digit one, and the twelfth pool's worker is `pool-12-thread-`,
+the hundred-and-first's `pool-101-thread`. The report folds such a name as
+the name whole, `HwBinder:#_#` and `pool-#-thread-#`, so the pid a run
+happened to get moves no row, and keeps the cut one in the row's `variants`.
+A mask still meets the name the trace holds: `pool-*-thread*`, not
+`pool-*-thread-*`.
+
+`Thread-N` has two origins. The JDK gives it to a `Thread(` created without a
+name; ART gives it to a native thread that C or C++ attaches to the VM with
+`AttachCurrentThread(&env, nullptr)`, over any name `pthread_setname_np` set.
+Their slices tell them apart: a renderer's `queueBuffer`, Vulkan calls and a
+C++ library's own sections are the second kind. `echolot mark --pools` lists
+both, the second as `[jni]` rows: the name goes into `JavaVMAttachArgs` at
+the attach call, and naming a Java thread beside it changes nothing.
 
 ## System slices of a cold start
 

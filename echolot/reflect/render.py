@@ -13,7 +13,9 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .. import table
-from .facts import Facts
+# Written the way the Marker Report is (#992).
+from ..render import to_json as to_json
+from .facts import Facts, size_text
 from .model import Session
 from .signals import Signal
 
@@ -69,13 +71,11 @@ def build(session: Session, facts: Facts, signals: list[Signal]) -> dict[str, An
         "conclusion": facts.conclusion,
         "instrumentation": facts.instrumentation,
         "cost": {**facts.cost, "top_outputs": facts.top_outputs, "gaps": facts.gaps},
+        "reports": facts.reports,
         "runs_recorded": facts.runs,
+        "runs_by": facts.runs_by,
         "notes": session.notes,
     }
-
-
-def to_json(report: dict[str, Any]) -> str:
-    return json.dumps(report, ensure_ascii=False, indent=2)
 
 
 # ---------------------------------------------------------------- markdown
@@ -105,6 +105,15 @@ def _head(report: dict[str, Any], out: list[str]) -> None:
         out.append(f"cwd `{src['cwd']}`" + (f" · branch `{src['git_branch']}`"
                                             if src.get("git_branch") else ""))
     out.append(_config_line(ctx.get("config") or {}))
+    inv = ctx.get("investigation")
+    if inv:
+        # Why this session and not the newest: `--hunt N` read it off the
+        # run log (#826).
+        question = f' "{inv["question"]}"' if inv.get("question") else ""
+        out.append(f"Investigation #{inv['n']}{question} ({inv.get('status') or 'open'}): "
+                   f"{inv.get('runs', 0)} run(s) of this "
+                   + ("session logged inside it, by the id they carry" if inv.get("by") == "session"
+                      else "sitting logged inside it, which carry no session id"))
     # Said here rather than left to the Not-checked section. The checks held
     # back are the loudest number in the tally below, and a reader who
     # does not know why reads it as a report that failed to do its job.
@@ -121,6 +130,8 @@ def _config_line(cfg: dict[str, Any]) -> str:
         return ("Config: _none found in this directory — protocol checks that "
                 "need it were skipped_")
     bits = [f"`{cfg.get('path')}`"]
+    if cfg.get("source") == "session":
+        bits[-1] += " (the copy this session ran with `-c`)"
     if cfg.get("scenario"):
         bits.append(f"scenario `{cfg['scenario']}`")
     elif cfg.get("scenarios"):
@@ -129,7 +140,15 @@ def _config_line(cfg: dict[str, Any]) -> str:
         bits.append(f"max_rounds {cfg['max_rounds']}")
     if cfg.get("instrumentation_allowed"):
         bits.append("allowed " + ", ".join(f"`{a}`" for a in cfg["instrumentation_allowed"]))
-    return "Config: " + " · ".join(bits)
+    line = "Config: " + " · ".join(bits)
+    if cfg.get("changed"):
+        # The checks can only read the file as it is now; said, so a verdict
+        # on a threshold the session never saw is not taken for its own.
+        line += (f"\n_The file changed after this session ran: its runs logged "
+                 f"{', '.join(f'`{s}`' for s in cfg.get('logged_sha') or [])}, it "
+                 f"holds `{cfg.get('sha_now')}` now. The protocol checks read it "
+                 f"as it is now._")
+    return line
 
 
 def _tally(report: dict[str, Any], out: list[str]) -> None:
@@ -292,7 +311,7 @@ def _call_notes(c: dict[str, Any]) -> list[str]:
     if not c.get("ran", True):
         note.append("shell skipped it")
     elif c.get("shared", 1) > 1:
-        note.append(f"{c['shared']} calls in one line")
+        note.append(f"{c['shared']} calls in one tool call")
     return note
 
 
@@ -403,9 +422,9 @@ def _instrumentation(report: dict[str, Any], out: list[str]) -> None:
     if tree.get("checked"):
         left = tree.get("files") or []
         out.append("The tree when this report was made: "
-                   + (f"{len(left)} file(s) still carry the prefix — "
+                   + (f"{len(left)} file(s) still carry temporary markers — "
                       + ", ".join(f"`{p}`" for p in left[:6]) if left
-                      else "no file carries the prefix."))
+                      else "no file carries a temporary marker."))
     out.append("")
 
 
@@ -445,10 +464,39 @@ def _cost(report: dict[str, Any], out: list[str]) -> None:
     out.append("")
 
 
+def _reports(report: dict[str, Any], out: list[str]) -> None:
+    """Each report an analyze built: what it said about its window, its size
+    and how much of it reached the agent (#545)."""
+    reps = report.get("reports") or []
+    if not reps:
+        return
+    out.append("## Reports the session built")
+    out.append("")
+    out.append(_table([{
+        "time": _t(r.get("ts")), "agent": r.get("agent"), "exit": r.get("exit"),
+        "frames": r.get("drawn"),
+        "report": r.get("on_disk", "—") + (f", {size_text(r['json_bytes'])} + "
+                                           f"{size_text(r.get('md_bytes'))} md"
+                                           if r.get("json_bytes") else ""),
+        "printed": r.get("printed"), "read back": r.get("read_after"),
+        "said": _oneline("; ".join(r.get("said") or []) or "—", 90),
+    } for r in reps]))
+    out.append("")
+
+
 def _recorder(report: dict[str, Any], out: list[str]) -> None:
     runs = report.get("runs_recorded") or []
     out.append("## Recorder (`.echolot/log/runs.jsonl`)")
     out.append("")
+    by = report.get("runs_by") or {}
+    if by.get("by_session") or by.get("other_sessions"):
+        # Which lines are this session's is the claim the table rests on, so
+        # it says how it knows: the id a line carries, or its time alone —
+        # the honest unknown of a line written without one (#543).
+        out.append(f"_{by.get('by_session', 0)} line(s) carry this session's id, "
+                   f"{by.get('by_time', 0)} carry none and are taken by time; "
+                   f"{by.get('other_sessions', 0)} line(s) of other sessions left out._")
+        out.append("")
     if runs:
         out.append(_table([{
             "time": _t(r.get("ts", "")), "cmd": r.get("cmd"), "exit": r.get("exit"),
@@ -469,7 +517,7 @@ def _sources(report: dict[str, Any], out: list[str]) -> None:
 
 _SECTIONS = (_head, _tally, _signals, _passed, _not_checked, _entry, _timeline,
              _echolot_calls, _questions, _conclusion, _hunts, _instrumentation,
-             _cost, _recorder, _sources)
+             _cost, _reports, _recorder, _sources)
 
 
 # ------------------------------------------------------------------ helpers

@@ -69,15 +69,24 @@ def test_the_loop_stops_before_recording_a_round_nobody_analyses():
 
 def test_the_loop_says_bare_compare_takes_the_last_two_analyze_runs():
     flat = _flat(LOOP)
-    check("the last two analyze runs", "last two `analyze` runs" in flat, flat)
+    check("the last two analyze runs", "last two `analyze` runs that are rounds" in flat, flat)
+    check("that a look is left out, and the pair is named (#613)",
+          "A look is left out" in flat and "names the two reports taken" in flat, flat)
     check("and how to pick the rounds after an extra one",
           "echolot hunt --show <n>" in flat, flat)
 
 
 def test_every_cleanup_check_covers_the_checkout_and_the_untagged_half():
-    """Markers may go into every path of `instrumentation.allowed`, and the
-    `endSection()` half of a pair carries the tag and not the prefix."""
-    grep = "grep -rn --include='*.kt' --include='*.java' -e AGENTTMP_ -e 'echolot:mark' ."
+    """Markers may go into every path of `instrumentation.allowed`, C and C++
+    under `src/main/cpp` among them (#1009), and the `endSection()` half of a
+    pair carries the tag and not the prefix. The texts give the check
+    `reflect` suggests, which greps the suffixes `mark.marker_files` reads."""
+    from echolot.domains import NATIVE_EXT, SOURCE_EXT
+    from echolot.reflect.signals import _cleanup_grep
+
+    grep = _cleanup_grep("AGENTTMP_")
+    check("the check greps every suffix the marker walk reads",
+          all(f"--include='*{ext}'" in grep for ext in SOURCE_EXT + NATIVE_EXT), grep)
     for path in (LOOP, GUIDE_HUNT, HUNT_COMMAND):
         check(f"{path.name} gives the whole check", grep in _flat(path), path)
     for path in [*(ROOT / "echolot").rglob("*.md"), *(ROOT / "echolot").rglob("*.py"),
@@ -117,6 +126,31 @@ def test_the_anr_guide_reads_the_lead_anr_prints():
     check("the missing lock notes", "Who was holding what" in flat, flat)
 
 
+def test_the_anr_texts_know_an_event_from_a_tool_holds_one_thread():
+    """An agent holds a Crashlytics event from its tool, not the export; the
+    texts say `anr` reads it, that it is one thread, and what to ask for when
+    the question is a lock — in the words the report itself prints (#527)."""
+    from echolot import anr
+    from tests.test_anr_event import MAIN_IN_THE_APP, _event
+
+    report = anr.parse(_event(MAIN_IN_THE_APP))
+    printed = anr.render(report)
+    door = _flat(ROOT / "echolot" / "claude" / "skills" / "echolot" / "SKILL.md")
+    section = door[door.index("## When what arrived is an ANR"):door.index("## Reading the report")]
+    for name, flat in (("the door's ANR section", section),
+                       ("the anr guide", _flat(ROOT / "echolot" / "guide" / "anr.md")),
+                       ("the loop", _flat(LOOP))):
+        check(f"{name}: an event from a tool reads", "Crashlytics event" in flat, flat)
+        check(f"{name}: one thread", "one thread" in flat, flat)
+        check(f"{name}: the export is what to ask for on a lock",
+              "console's export of that event" in flat, flat)
+    for name, flat in (("the door", section), ("the guide",
+                                               _flat(ROOT / "echolot" / "guide" / "anr.md"))):
+        row = "The other threads, their states and their locks"
+        check(f"{name} quotes the gap the report prints", row in flat and row in printed,
+              printed)
+
+
 # --- stale counts and keys (#275) -----------------------------------------------
 
 REFS = ROOT / "echolot" / "claude" / "skills" / "echolot" / "references"
@@ -141,29 +175,33 @@ def test_the_hunt_texts_let_collect_set_the_last_round_aside():
 
 
 def test_the_report_example_runs_every_shipped_detector():
-    from echolot.main import DETECTOR_DIR
+    from echolot.analyze import DETECTOR_DIR
+    from echolot.needs import debugging_only
     from echolot.tp import load_detectors
-    shipped = len(load_detectors(DETECTOR_DIR))
-    text = _read(REFS / "report.md")
-    check("detectors_run is the shipped count",
-          f'"detectors_run": {shipped},' in text, shipped)
+    detectors = load_detectors(DETECTOR_DIR)
+    # An ordinary round's: the detectors of a debugging recording are left
+    # out of it (#1387).
+    ordinary = len(detectors) - len(debugging_only(detectors))
+    text = _read(REFS / "report-schema.md")
+    check("detectors_run is what an ordinary round runs",
+          f'"detectors_run": {ordinary},' in text, ordinary)
 
 
 def test_the_comparison_examples_carry_what_compare_writes():
-    report_md, compare_md = _read(REFS / "report.md"), _read(ROOT / "docs" / "compare.md")
-    for name, text in (("report.md", report_md), ("compare.md", compare_md)):
+    report_md, compare_md = _read(REFS / "report-compare.md"), _read(ROOT / "docs" / "compare.md")
+    for name, text in (("report-compare.md", report_md), ("compare.md", compare_md)):
         check(f"{name}: the ratio as compare rounds it", '"ratio": 73.01' in text, name)
-    check("report.md: values and runs on both sides",
+    check("report-compare.md: values and runs on both sides",
           report_md.count('"values": [ … ], "count": 1, "runs": "5/5"') == 2, report_md)
 
 
 def test_the_report_reference_warns_where_the_report_does():
-    from echolot import report
-    key = report.BUDGET_LABELS[0][0]
-    quiet = report._budget_lines({"window_ms": 100.0, "accounted_pct": 97.0, key: 97.0})
-    loud = report._budget_lines({"window_ms": 100.0, "accounted_pct": 94.0, key: 94.0})
+    from echolot import render
+    key = render.BUDGET_LABELS[0][0]
+    quiet = render._budget_lines({"window_ms": 100.0, "accounted_pct": 97.0, key: 97.0})
+    loud = render._budget_lines({"window_ms": 100.0, "accounted_pct": 94.0, key: 94.0})
     check("97% passes in silence and 94% does not", len(loud) > len(quiet), (quiet, loud))
-    flat = _flat(REFS / "report.md")
+    flat = _flat(REFS / "report-window.md")
     check("the reference says 95%", "The report warns below 95%" in flat, flat)
 
 
@@ -209,6 +247,13 @@ def test_the_sample_detector_would_pass_the_check_on_shipped_ones():
     sample = re.search(r"```sql\n(-- @id: my_detector.*?)```", _read(DETECTORS_MD), re.S)
     check("the page opens with a sample detector", sample, DETECTORS_MD)
     check("which ends in its LIMIT", _LIMIT_TAIL.search(sample.group(1)), sample.group(1))
+    # And holds the words `tests/test_explain.py` asks of a shipped one (#494).
+    from echolot.tp import parse_header
+    h = parse_header(sample.group(1))
+    check("its threshold says what it means, in what unit",
+          all(h.meanings[p] and h.units[p] for p in h.params), (h.units, h.meanings))
+    check("and a line explains each column its query returns",
+          list(h.columns) == ["location", "count", "total_ms", "max_ms", "detail"], h.columns)
 
 
 def test_the_intervals_sample_stands_for_what_its_rows_count():
@@ -225,7 +270,7 @@ def test_detectors_md_names_both_readers_of_claimed_name():
     check("app_init reads _claimed_name too", "`repeated_work` and `app_init`" in flat, flat)
     check("no 'one detector with no mask'", "the one detector with no mask" not in flat, flat)
     check("the intervals item fails the build",
-          "The first three things below fail the build" in flat, flat)
+          "The first four things below fail the build" in flat, flat)
 
 
 def test_the_main_thread_leaves_markers_to_the_loop():
@@ -256,13 +301,17 @@ def test_every_text_lists_what_stands_on_thread_state():
 # --- stale counts, commands and keys in README, docs/ and the example (#248) ---
 
 def test_every_lint_command_lints_what_ci_lints():
+    # CI lints the whole tree (#1066), so a script added outside echolot/,
+    # tests/ and action/ is read without a list to keep. Every text that tells
+    # a person what to run gives the same root, and none still names directories.
     ci = _read(ROOT / ".github" / "workflows" / "checks.yml")
-    check("CI lints action/", "ruff check --output-format=github echolot tests action" in ci, ci)
-    for path in ("CONTRIBUTING.md", ".github/pull_request_template.md", "docs/publishing.md"):
-        text = _read(ROOT / path)
-        check(f"{path}: the same three directories",
-              "ruff check echolot tests action" in text
-              and not re.search(r"ruff check echolot tests(?! action)", text), path)
+    runs = re.findall(r"run: (ruff check[^\n]*)", ci)
+    check("CI lints the whole tree", runs == ["ruff check --output-format=github ."], runs)
+    for path in ("CONTRIBUTING.md", ".github/pull_request_template.md",
+                 "docs/publishing.md", "docs/ru/publishing.md"):
+        commands = [c.strip() for c in re.findall(r"ruff check[^`\n#]*", _read(ROOT / path))]
+        check(f"{path}: the root, the way CI lints it",
+              commands and set(commands) == {"ruff check ."}, commands)
 
 
 def test_the_example_config_lists_every_runner_and_project_key_the_code_reads():
@@ -298,8 +347,13 @@ def test_a_hunt_opens_on_the_scenario_its_question_is_about():
         check(f"{path.name}: the investigation opens on one", "--scenario <name>" in flat,
               flat[:300])
     command = _flat(HUNT_COMMAND)
-    check("the command asks when the words fit none or more than one",
-          "fit none of them, or more than one, ask with `AskUserQuestion`" in command, command)
+    check("the command asks when the words fit more than one",
+          "when the words fit more than one, ask with `AskUserQuestion`" in command, command)
+    # And proposes a scenario when they fit none, one scenario or several,
+    # rather than hunting a scroll on the only scenario there is (#539).
+    check("and proposes a new one when they fit none",
+          "When the words fit none of the scenarios, propose adding one before anything is "
+          "recorded" in command and "With one, the words still have to fit it" in command, command)
     check("and the agent is told which scenario the investigation is about",
           "which one the investigation is about" in command, command)
 
@@ -320,6 +374,13 @@ def test_setup_adds_a_scenario_and_keeps_the_one_there():
           flat[-2000:])
     check("the new one is probed by name", "echolot collect --scenario feed_scroll -n 1" in flat,
           flat[-2000:])
+    # A command's journey begins with a tap or an intent, which the longest
+    # slices never hold: its start is asked from the list made for it (#615).
+    check("its start is asked from probe's start candidates",
+          "from probe's \"Start candidates\"" in flat and "`deliverInputEvent*`" in flat,
+          flat[-2000:])
+    check("with where the window opens without one",
+          "where it opens with no start" in flat, flat[-2000:])
     check("the plugin's setup points at it",
           "how to add a scenario" in _flat(PLUGIN / "echolot-setup" / "SKILL.md"))
 
@@ -345,3 +406,49 @@ def test_the_naming_reference_reads_compose_rows():
           flat[-3000:])
     check("and where to see them until a detector ranks them",
           "echolot names <trace> --grep '\\.kt:'" in flat, flat[-3000:])
+
+
+def _step(text: str, first: str, then: str) -> str:
+    """One numbered step of the loop's protocol, from its line to the next's."""
+    start = text.find(first)
+    end = text.find(then, start + 1)
+    check(f"the protocol has {first!r} and then {then!r}", 0 <= start < end, text[:400])
+    return " ".join(text[start:end].split())
+
+
+def test_the_loops_first_step_reads_the_views_and_never_report_json():
+    """Step 1 told the loop to read report.json with `echolot guide report` as
+    its schema, while the command list below said `echolot report` instead of
+    jq over it. On a large app's cold start that was 239 KB of json and 60 KB
+    of guide before the first hypothesis; the overview is 3.5 KB (#493)."""
+    text = _read(LOOP)
+    one = _step(text, "1. report = echolot analyze", "\n2. ")
+    check("it reads the overview analyze prints",
+          "the overview `echolot report` prints" in one, one)
+    check("then each detector that fired, and the markers, one command each",
+          "echolot report -d <id>" in one and "echolot report --markers" in one, one)
+    check("and nothing else",
+          "That is all step 1 reads" in one and "never cat it" in one, one)
+    check("the guide is for one field, after the first hypothesis",
+          "not before the first hypothesis" in one, one)
+    for told in re.finditer(r"\bread\b[^.\n]*?report\.json", text):
+        check("no line tells it to read report.json", False, told.group(0))
+    check("nor to read the guide whole", "read .echolot/out/report.json" not in text
+          and "the schema is what `echolot guide report`" not in text, one)
+    two = _step(text, "2. check the config", "\n3. ")
+    check("step 2 reads the overview's warnings, the fields behind them in --window --json",
+          "The overview says each of these in a ⚠️ line" in two
+          and "echolot report --window --json" in two, two)
+
+
+def test_the_main_thread_reads_thresholds_off_the_overview():
+    """The command that hands the loop its brief read `params_source` out of
+    report.json; the plugin's hunt and the guide read the `thresholds` column
+    of `echolot report`. One reading, in every text (#493)."""
+    command = _flat(HUNT_COMMAND)
+    check("the command reads the thresholds column",
+          "the `thresholds` column of `echolot report`" in command
+          and "in the last `report.json`" not in command, command)
+    check("as the guide does", "`thresholds` column of `echolot report`" in _flat(GUIDE_HUNT))
+    check("and the plugin's hunt",
+          "`thresholds` column of `echolot report`" in _flat(PLUGIN / "echolot-hunt" / "SKILL.md"))

@@ -29,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from echolot import fixture, mark, recorder, scan, selftest  # noqa: E402
 from echolot import report as report_mod  # noqa: E402
+from echolot import render as render_mod  # noqa: E402
 from echolot.config import Config  # noqa: E402
 from echolot.main import _markers_against_code, main  # noqa: E402
 from tests.support import check  # noqa: E402
@@ -39,7 +40,8 @@ ACTIVITY = ("class MainActivity : ComponentActivity() {\n"
             "        super.onCreate(savedInstanceState)\n"
             "    }\n"
             "}\n")
-BENCHMARK = '  buildTypes { benchmark { initWith release; applicationIdSuffix ".benchmark" } }\n'
+BENCHMARK = ('  buildTypes { release { signingConfig signingConfigs.debug }\n'
+             '    benchmark { initWith release; applicationIdSuffix ".benchmark" } }\n')
 PAIR = ('    android.os.Trace.beginSection("{}") // echolot:mark\n'
         "    android.os.Trace.endSection() // echolot:mark\n")
 
@@ -113,11 +115,13 @@ def test_a_build_type_started_from_another_installs_and_debugs_as_that_one(
     check("and the store's package is release's alone", got == [":app:installRelease"], got)
 
 
-def test_more_variants_than_anyone_picks_from_name_none(tmp_path: Path) -> None:
+def test_more_variants_than_anyone_picks_from_name_the_first_as_a_guess(tmp_path: Path) -> None:
     four = "  productFlavors { one { }\n two { }\n three { }\n four { } }\n"
     _app(tmp_path / "four", four)
-    got = scan.install_tasks(tmp_path / "four", "com.example.app")
-    check(f"more than {scan.INSTALL_TASKS_SHOWN} is said in words", got == [], got)
+    got = scan.installs(tmp_path / "four", "com.example.app")
+    check(f"of more than {scan.INSTALL_TASKS_SHOWN}, the first alone, said to be a guess (#1215)",
+          [i.task for i in got] == [":app:installFourRelease"] and "a guess: 4 `release` builds" in got[0].guess,
+          got)
     _app(tmp_path / "two", "  productFlavors { one { }\n two { } }\n")
     got = scan.install_tasks(tmp_path / "two", "com.example.app")
     check("two are both named", got == [":app:installOneRelease", ":app:installTwoRelease"], got)
@@ -329,19 +333,19 @@ def test_the_views_say_it_where_the_markers_are_looked_for() -> None:
     rep = _report([])
     rep["markers"]["unbuilt"] = {"names": ["AGENTTMP_a"], "files": ["A.kt"], "mode": "command",
                                  "install": [":app:installBenchmark", ":app:installRelease"]}
-    view = report_mod.markers_view(rep)
+    view = render_mod.markers_view(rep)
     check("`report --markers`, above the line that says there are none",
           view.index("Build and install the app with `./gradlew :app:installBenchmark` "
                      "(or `:app:installRelease`, whichever is on the phone)")
           < view.index("_no markers"), view)
     check("`report`, in its header", "is in the code and not in these traces"
-          in report_mod.overview(rep), report_mod.overview(rep))
+          in render_mod.overview(rep), render_mod.overview(rep))
     check("and `report --json`", report_mod.select(rep, [], None, False, False)["markers"][
         "unbuilt"]["names"] == ["AGENTTMP_a"])
     rep["markers"]["unbuilt"]["install"] = []
     check("no task, the words alone",
-          "Build and install the app, then record again." in report_mod.markers_view(rep),
-          report_mod.markers_view(rep))
+          "Build and install the app, then record again." in render_mod.markers_view(rep),
+          render_mod.markers_view(rep))
 
 
 # The markers the fixture's trace holds besides the one each test puts in it.

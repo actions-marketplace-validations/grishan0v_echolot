@@ -20,7 +20,7 @@ import re
 import textwrap
 from pathlib import Path
 
-from . import codex, hosts, recorder
+from . import codex, hosts, plugin, recorder
 
 GUIDE_DIR = Path(__file__).resolve().parent / "guide"
 CLAUDE_DIR = Path(__file__).parent / "claude"
@@ -49,6 +49,15 @@ def guide_topics() -> dict[str, Path]:
     return topics
 
 
+# The most `echolot guide report` may print, in bytes. The reference was one
+# file of 77 KB that an agent read whole to look one field up (#493, #854);
+# it is now a page on how to read a report, and every part it leaves out is
+# a topic of its own, `report-<topic>`, which the page names.
+GUIDE_REPORT_LIMIT = 8 * 1024
+# The topics the report reference was cut into, by the prefix of their files.
+REPORT_TOPIC_PREFIX = "report-"
+
+
 def guide_text(path: Path) -> str:
     """A topic's text as printed: without the frontmatter a subagent file has."""
     text = path.read_text(encoding="utf-8")
@@ -57,14 +66,17 @@ def guide_text(path: Path) -> str:
         if end >= 0:
             text = text[end + len("\n---\n"):]
     return text.strip()
+# The skill every client's session opens first: the door to the rest.
+DOOR = "skills/echolot/SKILL.md"
 # What `init` installed, file by file: the manifest lets `doctor` tell a file
 # the project customised from one the package has since moved on from.
 LAYER_MANIFEST = "echolot-layer.json"
 # Files echolot does not own outright. `.claude/settings.json` is Claude
 # Code's, and a project keeps its hooks and its enabled plugins in it; the
-# template contributes one permission line and nothing else. Copying the
-# template over it — which is what `init --force` did — hands the project
-# back that one line and takes the rest of its configuration with it.
+# template contributes one permission and the two `echolot hook` entries
+# (#1064), and nothing else. Copying the template over it — which is what
+# `init --force` did — hands the project back echolot's part and takes the
+# rest of its configuration with it.
 MERGED = ("settings.json",)
 # Where the permission goes in a private install (`init --private`): Claude
 # Code's per-machine settings, which it reads beside settings.json. The
@@ -343,10 +355,16 @@ def audit(project: Path) -> dict | None:
     part is there ("current") or not yet ("stale", which plain `init` fixes).
     """
     root = project / ".claude"
-    if not (root / "skills" / "echolot" / "SKILL.md").exists():
-        return None
     manifest = _read_manifest(root)
     installed = manifest.get("files") or {}
+    # The layer is here when its door is, or when a manifest says an `init`
+    # put it in. Hanging it on SKILL.md alone read a layer whose skill had
+    # gone — `.claude/skills` swapped for a link to another agent's directory
+    # — as none installed, with its manifest and four files still there; and
+    # `init` then had no manifest entry to judge them by, kept them as
+    # `differs`, and needed a second run to update them (#502).
+    if not (root / DOOR).exists() and not installed:
+        return None
     private = hosts.load_private(project)
     rows = []
     for src in template_files():
@@ -491,6 +509,24 @@ def assess(project: Path) -> dict:
                 says = f"not installed — this project points {named} at echolot"
             return {"verdict": "opted-out", "status": None, "files": {},
                     "command": None, "says": says}
+        # Nothing chosen yet, and the plugin already installed: plain `init`
+        # would put `.claude/` beside it, and Claude Code would load every
+        # skill twice. The plugin's door forbids it; the first `echolot` in
+        # the project said it (#598).
+        plugged = plugin.init_for(project)
+        # A plugin in Cursor or Codex only: `--for plugin` would leave Claude
+        # Code with no skills, so the line says where the plugin is not (#740).
+        left_out = plugin.claude_left_out(project)
+        if plugged:
+            return {"verdict": "absent", "status": None, "files": {},
+                    "command": plugged, "says": f"none installed here, and the "
+                    f"echolot plugin is in {plugin_hosts(project)}"
+                    + (", not Claude Code" if left_out else "")}
+        if left_out:
+            # Run in Claude Code: plain `init` installs the skills it reads.
+            return {"verdict": "absent", "status": None, "files": {},
+                    "command": "echolot init", "says": f"none installed here, and "
+                    f"Claude Code has no echolot plugin (it is in {plugin_hosts(project)})"}
         return {"verdict": "absent", "status": None, "files": {},
                 "command": "echolot init", "says": "none installed here"}
     if not hosts.wants_claude(project):
@@ -529,6 +565,11 @@ def assess(project: Path) -> dict:
             "command": command, "says": None}
 
 
+def plugin_hosts(project: Path) -> str:
+    """The agents that have echolot's plugin for this project, by name."""
+    return " and ".join(hosts.BY_KEY[k].title for k in plugin.for_project(project))
+
+
 def _counts(files: dict[str, list[str]]) -> str:
     return ", ".join(f"{len(files[s])} {s}" for s in SHOWN if s in files)
 
@@ -543,16 +584,76 @@ _NO_MANIFEST = (f"if this is already the newest echolot, the manifest is what "
                 f"then keeps every file that differs until `--all` is chosen")
 
 
+# Other agents' skills directories in a project, where a person may have
+# copied echolot's door by hand. `.agents/skills/` is not here: Codex's
+# /import writes there, and `codex.imported` names what it left.
+OTHER_SKILLS = (".gemini/skills", ".cursor/skills", ".github/skills")
+
+
+def strays(project: Path) -> list[str]:
+    """Copies of echolot's door in other agents' skills directories.
+
+    Nothing keeps them current: `init` writes the door into `.claude/` and
+    nowhere else. A directory linked to `.claude/skills` holds the door
+    itself and is left out (#503).
+    """
+    door = project / ".claude" / DOOR
+    return [f"{d}/echolot/" for d in OTHER_SKILLS
+            if (project / d / "echolot" / "SKILL.md").is_file()
+            and not codex.same_file(project / d / "echolot" / "SKILL.md", door)]
+
+
+def _strays_said(found: list[str]) -> str:
+    return (f"Copies of echolot's door skill that nothing keeps current: "
+            f"{', '.join(found)}. `echolot init` updates only .claude/, and "
+            f"`echolot guide` gives any agent the current text. echolot deletes "
+            f"nothing — remove them, unless someone here keeps them on purpose.")
+
+
 # Said on the layer line when `init --private` installed here: a reader of
 # `status` should know that the team does not see this install.
 PRIVATE_NOTE = "private to this clone: git ignores what init wrote"
 
 
+def kept_from_git(project: Path) -> list[Path]:
+    """The files of a private install that say whether git ignores it: the
+    choice `init` saved, under `.echolot/`, and the layer's manifest. Every
+    private install writes the first, and both are echolot's alone, never
+    the team's."""
+    return [f for f in (hosts.choice_path(project), project / ".claude" / LAYER_MANIFEST)
+            if f.is_file()]
+
+
+def private_note(project: Path) -> str | None:
+    """What `echolot` says of a private install, asked of git: None where
+    `init --private` did not install.
+
+    It was said from the saved choice alone, and stood beside a layer git
+    saw whole: a folder named `android [v2]`, an exclude file `init` could
+    not write (#738).
+    """
+    if not hosts.load_private(project):
+        return None
+    from . import exclude  # late: git is asked only for a private install
+    repo = exclude.find(project)
+    seen = exclude.unseen(repo, kept_from_git(project)) if repo is not None else None
+    if not seen:
+        return PRIVATE_NOTE
+    return (f"private to this clone, and yet git sees what init wrote "
+            f"({seen[0].relative_to(project).as_posix()}) → "
+            f"`echolot init --private` hides it again")
+
+
 def one_line(project: Path) -> tuple[str, str]:
     """(verdict, one line) about the project's .claude/ layer — for -q."""
     verdict, line = _one_line(project)
-    if verdict not in ("absent", "newer") and hosts.load_private(project):
-        line += f" · {PRIVATE_NOTE}"
+    note = private_note(project) if verdict not in ("absent", "newer") else None
+    if note:
+        line += f" · {note}"
+    found = strays(project)
+    if found:
+        line += (f" · {len(found)} copies of echolot's door in other agents' "
+                 f"skills that nothing keeps current (`echolot doctor` lists them)")
     return verdict, line
 
 
@@ -583,7 +684,9 @@ def _one_line(project: Path) -> tuple[str, str]:
     if verdict == "stale":
         kept = ("; the files edited here are kept"
                 if any(s in files for s in EDITED) else "")
-        return verdict, f"layer: STALE — {what} → `{a['command']}`{kept}"
+        door = (f"; the door skill .claude/{DOOR} is missing"
+                if DOOR in files.get("missing", []) else "")
+        return verdict, f"layer: STALE — {what}{door} → `{a['command']}`{kept}"
     if verdict == "differs":
         return verdict, (f"layer: STALE — {what} → `{a['command']}` overwrites "
                          f"them, edits made here included — ask first")
@@ -602,6 +705,17 @@ def print_status(project: Path) -> str | None:
 
     The same verdict and the same command as `one_line`, with the files named.
     """
+    verdict = _print_status(project)
+    found = strays(project)
+    if found:
+        print()
+        print(textwrap.fill(_strays_said(found), width=80, initial_indent="  ",
+                            subsequent_indent="  ", break_on_hyphens=False,
+                            break_long_words=False))
+    return verdict
+
+
+def _print_status(project: Path) -> str | None:
     a = assess(project)
     verdict, files, status = a["verdict"], a["files"], a["status"]
     print("\n## The .claude/ layer in this project\n")
@@ -625,6 +739,14 @@ def print_status(project: Path) -> str | None:
                             break_long_words=False))
         return verdict
     if verdict == "absent":
+        if a["command"] != "echolot init":
+            print(textwrap.fill(
+                f"{a['says']}. `{a['command']}` writes the .gitignore lines and "
+                f"keeps .claude/ out: the skills come with the plugin. Plain "
+                f"`echolot init` would install them a second time.",
+                width=80, initial_indent="  ", subsequent_indent="  ",
+                break_on_hyphens=False, break_long_words=False))
+            return verdict
         print(f"  {a['says']}. `{a['command']}` puts the skill, the agent "
               f"and the commands into ./.claude/")
         return verdict
@@ -646,8 +768,11 @@ def print_status(project: Path) -> str | None:
     if status["installed_by"]:
         print(f"  installed by echolot {status['installed_by']}, "
               f"this is {recorder.version()}")
-    if hosts.load_private(project):
+    note = private_note(project)
+    if note == PRIVATE_NOTE:
         print(f"  {PRIVATE_NOTE} — `echolot init --shared` hands it to the team")
+    elif note:
+        print(f"  {note}")
     if verdict == "current":
         print("  the layer is current.")
     elif verdict == "stale":

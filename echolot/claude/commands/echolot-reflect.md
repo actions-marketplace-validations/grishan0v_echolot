@@ -22,12 +22,16 @@ and signals, no conclusions. You draw those.
 echolot reflect --list            # which sessions are there
 echolot reflect --last            # the newest one that used echolot (default)
 echolot reflect --session <id>    # a specific one
+echolot reflect --hunt <n>        # the one that worked inside investigation n
 echolot reflect --all             # every session, plus summary.md
 ```
 
-Then read `.echolot/reflect/<id>.json` — the `signals` array first, then
-`hunts`, `echolot_calls`, `questions`, `entry`. The markdown is the same data
-for a human; do not re-read the transcript itself.
+What it prints to you is the row `--all` gives each session — its warnings by
+id — and the paths. Then read `.echolot/reflect/<id>.json` — the `signals` array first, then
+`hunts`, `reports` (what each `analyze` said about its window, and how much of
+it reached the agent), `echolot_calls`, `questions`, `entry`. The markdown is the same data
+for a human, printed only to a terminal (or with `--full`); do not re-read the
+transcript itself.
 
 ## What to return
 
@@ -49,7 +53,10 @@ Rules:
 
 - **A signal is a pointer, not a verdict.** `report_sliced_by_hand` eight
   times means "look at what the one-liners selected", not "add a flag". Say
-  what the agent was after and only then what would have served it.
+  what the agent was after and only then what would have served it. A
+  signal's `hint` names the case where the facts carry one — the help the
+  agent read and the flags it then used, the parts of report.json it took —
+  and is where to start.
 - **Separate the tool's faults from the environment's.** A hook redirect or a
   missing python module is friction the tool may absorb, not a bug in it; say
   which side each item is on.

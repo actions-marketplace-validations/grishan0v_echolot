@@ -103,7 +103,59 @@ def test_an_application_id_not_read_is_no_derived_value(tmp_path: Path) -> None:
     check("and said in the notes", any("applicationId could not be read" in n for n in facts.notes))
 
 
-def test_the_skeleton_takes_one_benchmark_class(tmp_path: Path) -> None:
+def test_the_application_id_note_is_printed_once(tmp_path: Path) -> None:
+    """#550: `skeleton` added the note after `render` had printed the Notes."""
+    script = GROOVY.replace('applicationId = "com.example.app"', "applicationId = AppConfig.ID")
+    facts = scan.describe(repo(tmp_path, script), devices=False)
+    text = scan.render(facts)
+    notes = text.split("## Notes", 1)[1].split("## A config", 1)[0] if "## Notes" in text else ""
+    check("under ## Notes", "applicationId could not be read" in notes, text)
+    scan.skeleton(facts)
+    scan.render(facts)
+    check("and kept once, however often the draft is drawn",
+          sum("applicationId could not be read" in n for n in facts.notes) == 1, facts.notes)
+
+
+def test_a_section_named_by_a_constant_of_another_module_is_read(tmp_path: Path) -> None:
+    """#516: the section names live in a constants object of another module."""
+    root = repo(tmp_path)
+    (root / "benchmark/src/main/java/com/example/benchmark/StartupBenchmark.kt").unlink()
+    _write(root, "core/tracing/src/main/java/com/example/tracing/AppTraces.kt",
+           "package com.example.tracing\nobject AppTraces {\n"
+           '  const val LIST_SHOWN = "list_shown"\n'
+           '  const val COLLECTION_LOAD = "collection_load"\n}\n')
+    _write(root, "benchmark/src/main/java/com/example/benchmark/ListBench.kt",
+           "package com.example.benchmark\nimport com.example.tracing.AppTraces\n"
+           "class ListBench {\n  @get:Rule val rule = MacrobenchmarkRule()\n  @Test\n"
+           "  fun listShown() = rule.measureRepeated(metrics = listOf(StartupTimingMetric(), "
+           "TraceSectionMetric(AppTraces.LIST_SHOWN), TraceSectionMetric(AppTraces.NOWHERE)), "
+           "startupMode = StartupMode.COLD) {}\n}\n")
+    facts = scan.describe(root, devices=False)
+    cls = facts.benchmarks[0]["classes"][0]
+    check("the constant's value, from the other module", cls["metrics"] == ["list_shown"], cls)
+    check("the one declared nowhere kept by its name",
+          cls["unresolved"] == ["AppTraces.NOWHERE"], cls)
+    text = "\n".join(scan.skeleton(facts))
+    check("and the draft ends at it", 'end: {name: "list_shown"' in text, text)
+    check("the summary names the one not read",
+          "`AppTraces.NOWHERE`: a constant whose value was not found" in scan.render(facts))
+
+
+def test_a_section_constant_not_found_is_named_in_the_draft(tmp_path: Path) -> None:
+    root = repo(tmp_path)
+    (root / "benchmark/src/main/java/com/example/benchmark/StartupBenchmark.kt").unlink()
+    _write(root, "benchmark/src/main/java/com/example/benchmark/ListBench.kt",
+           "package com.example.benchmark\nclass ListBench {\n"
+           "  @get:Rule val rule = MacrobenchmarkRule()\n  @Test\n"
+           "  fun listShown() = rule.measureRepeated(metrics = listOf("
+           "TraceSectionMetric(AppTraces.LIST_SHOWN))) {}\n}\n")
+    facts = scan.describe(root, devices=False)
+    text = "\n".join(scan.skeleton(facts))
+    check("no name guessed", 'end: {name: "?"' in text, text)
+    check("the identifier to look up", "TraceSectionMetric(AppTraces.LIST_SHOWN)" in text, text)
+
+
+def test_each_scenario_takes_one_benchmark_class(tmp_path: Path) -> None:
     root = repo(tmp_path)
     (root / "benchmark/src/main/java/com/example/benchmark/StartupBenchmark.kt").unlink()
     _write(root, "benchmark/src/main/java/com/example/benchmark/ScrollBench.kt",
@@ -116,16 +168,25 @@ def test_the_skeleton_takes_one_benchmark_class(tmp_path: Path) -> None:
            'rule.measureRepeated(metrics = listOf(TraceSectionMetric("HomeReady")), '
            "startupMode = StartupMode.COLD) {}\n}\n")
     text = "\n".join(scan.skeleton(scan.describe(root, devices=False)))
-    check("the test, the anchor and the filter are one class's",
-          "name: coldStart" in text and "StartupBench.kt" in text
-          and "class=com.example.benchmark.StartupBench\"" in text and "ScrollBench" not in text,
-          text)
+    # A scenario each since #517, and no piece of one in the other's block.
+    blocks = text.split("\nrunner:")[0].split("scenarios:\n")[1].split("\n  ScrollBench:\n")
+    check("the cold start first: its anchor and its filter",
+          blocks[0].startswith("  StartupBench:\n") and 'end: {name: "HomeReady"' in blocks[0]
+          and "class=com.example.benchmark.StartupBench\"" in blocks[0]
+          and "ScrollBench" not in blocks[0], text)
+    check("then the scroll: its window and its filter",
+          "window: {name: whole" in blocks[1] and "ScrollBench.kt" in blocks[1]
+          and "class=com.example.benchmark.ScrollBench\"" in blocks[1]
+          and "StartupBench" not in blocks[1] and "HomeReady" not in blocks[1], text)
 
 
 def test_every_module_is_allowed_and_build_logic_is_not(tmp_path: Path) -> None:
     root = repo(tmp_path)
     for i in range(15):
+        _write(root, f"lib{i:02d}/build.gradle", "plugins { id 'com.android.library' }\n")
         _write(root, f"lib{i:02d}/src/main/java/A.kt", "class A\n")
+    with (root / "app/build.gradle").open("a", encoding="utf-8") as script:
+        script.write("dependencies {\n" + "".join(f"  implementation project(':lib{i:02d}')\n" for i in range(15)) + "}\n")
     _write(root, "buildSrc/src/main/kotlin/AppConfig.kt", "object AppConfig\n")
     _write(root, "build-logic/convention/build.gradle.kts", "plugins { `kotlin-dsl` }\n")
     _write(root, "build-logic/convention/src/main/kotlin/Conv.kt", "class Conv\n")

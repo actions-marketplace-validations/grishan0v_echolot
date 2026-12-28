@@ -70,6 +70,7 @@ def test_harvest_takes_what_appeared_and_leaves_what_was_there(tmp_path):
     them; gathering by "newer than the moment we started" is what keeps a
     second run about the second run.
     """
+    import os
     import time
 
     root = tmp_path / "project"
@@ -77,9 +78,10 @@ def test_harvest_takes_what_appeared_and_leaves_what_was_there(tmp_path):
     old_dir.mkdir(parents=True)
     stale = old_dir / "Startup_iter000_2026-08-28.perfetto-trace"
     stale.write_bytes(b"from a previous sitting")
+    # Older than `when.SLACK_S`, as a previous sitting is (#1115).
+    os.utime(stale, (time.time() - 3600, time.time() - 3600))
 
     since = time.time()
-    time.sleep(0.01)
     fresh = old_dir / "Startup_iter000_2026-09-09.perfetto-trace"
     fresh.write_bytes(b"from this one")
 
@@ -102,7 +104,7 @@ def test_a_gradle_run_says_which_knobs_it_ignored(tmp_path, monkeypatch):
     project.mkdir()
     said: list[str] = []
 
-    monkeypatch.setattr(runner, "run_command", lambda *a, **kw: 1.0)
+    monkeypatch.setattr(runner, "run_command", lambda *a, **kw: runner.Ran(1.0, "", ""))
     monkeypatch.setattr(runner, "harvest",
                         lambda *a, **kw: [{"path": tmp_path / "t", "size": 1}])
 
@@ -120,3 +122,27 @@ def test_a_gradle_run_says_which_knobs_it_ignored(tmp_path, monkeypatch):
     # The benchmark's own perfetto config decides whether a sampler runs, and
     # the report says whether one did.
     assert "runner.sampling" in warned[0], warned[0]
+
+
+def test_a_gradle_run_says_recomposition_tracing_is_not_for_it(tmp_path, monkeypatch):
+    """Recomposition tracing is switched on over adb before a launch, and a
+    macrobenchmark launches the app itself: in this mode it is one of the
+    keys that do not apply, with a line of its own saying where it does."""
+    project = tmp_path / "app"
+    project.mkdir()
+    said: list[str] = []
+    monkeypatch.setattr(runner, "run_command", lambda *a, **kw: runner.Ran(1.0, "", ""))
+    monkeypatch.setattr(runner, "harvest",
+                        lambda *a, **kw: [{"path": tmp_path / "t", "size": 1}])
+
+    runner.collect(
+        package="com.example.app", out_dir=tmp_path / "out", iterations=1,
+        name="startup", log=said.append,
+        section={"mode": "gradle", "gradle_task": ":benchmark:connected",
+                 "project_root": str(project), "recomposition_tracing": True},
+    )
+
+    warned = [line for line in said if "not apply" in line]
+    assert warned and "runner.recomposition_tracing" in warned[0], said
+    assert ("      Recomposition tracing is switched on over adb in launch and "
+            "command modes only, and is never for a benchmark's timings.") in said, said

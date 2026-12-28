@@ -38,7 +38,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from echolot import mark  # noqa: E402
 from echolot.main import main as cli  # noqa: E402
-from echolot.reflect import facts  # noqa: E402
 from tests.support import check  # noqa: E402
 
 
@@ -544,9 +543,10 @@ def test_the_base_class_is_named_for_java_as_for_kotlin(tmp_path):
     check("the note names where the override may be",
           any("inherits from BaseActivity" in n for n in notes), notes)
     check("a Kotlin constructor's parameter types are not the base",
-          mark.base_class("class Main(val a: Int) : Base() {}", "Main") == "Base")
+          mark.base_classes("class Main(val a: Int) : Base() {}", "Main") == ["Base"])
     check("and Kotlin's plain form still reads",
-          mark.base_class("class Main : AppCompatActivity() {", "Main") == "AppCompatActivity")
+          mark.base_classes("class Main : AppCompatActivity() {", "Main")
+          == ["AppCompatActivity"])
 
 
 # --- instrumentation.allowed ---------------------------------------------------
@@ -568,7 +568,8 @@ def test_allowed_roots_are_globs_segment_by_segment():
     for rel, inside in cases.items():
         check(f"{rel} is {'inside' if inside else 'outside'}",
               mark.under_allowed(rel, allowed) is inside)
-        check(f"reflect reads {rel} the same way", facts._under_any(rel, allowed) is inside)
+        check(f"the service reads {rel} the same way",
+              mark.Markers(Path("."), allowed=allowed).allowed(rel) is inside)
     check("no list, no limit", mark.under_allowed("anything/at/all.kt", []))
     check("trailing slashes are the same root",
           mark.under_allowed("app/src/main/A.kt", ["app/src/main/"]))
@@ -589,6 +590,70 @@ def test_plan_honours_a_glob(tmp_path):
     oc = next(p for p in pl.proposals if p.kind == "activity_oncreate")
     check("and one outside still shown, and refused", not oc.applicable, oc)
     check("with the note", "outside instrumentation.allowed" in oc.reason, oc.reason)
+
+
+def test_one_folder_written_as_text_is_a_list_of_one(tmp_path):
+    """`list()` of the text was a list of letters: `app/src/main` refused the
+    folder it names, and the lone `*` of `feature/*` allowed every one (#735)."""
+    write(tmp_path, "app/src/main/AndroidManifest.xml", manifest(LAUNCHER, application=""))
+    rel = "app/src/main/java/com/example/app/MainActivity.kt"
+    write(tmp_path, rel, (
+        "class MainActivity : ComponentActivity() {\n"
+        "    override fun onCreate(savedInstanceState: Bundle?) {\n"
+        "        super.onCreate(savedInstanceState)\n"
+        "    }\n"
+        "}\n"))
+    config = tmp_path / "echolot.yml"
+    for allowed, applicable in (("app/src/main", True), ('"feature/*"', False)):
+        config.write_text(f"instrumentation:\n  allowed: {allowed}\n", encoding="utf-8")
+        code, out, err = run("mark", "--root", str(tmp_path), "-c", str(config))
+        line = next((ln for ln in out.splitlines() if f"{rel}:2" in ln), "")
+        check(f"allowed: {allowed} exits 0", code == 0, out + err)
+        check(f"allowed: {allowed} marks the launcher's onCreate"
+              if applicable else f"allowed: {allowed} refuses it",
+              line.lstrip().startswith("+" if applicable else "·"), out)
+        if not applicable:
+            check("and says why", "outside instrumentation.allowed" in out, out)
+
+
+def test_every_spelling_of_a_folder_is_the_folder():
+    """`./app/src/main` split into `.`, `app`, …, and the `.` was held
+    against `app`: `mark` refused every place in the folder the page let
+    the agent edit (#839). `.` names the whole project, as on the page."""
+    rel = "app/src/main/kotlin/A.kt"
+    for entry in ("app/src/main", "./app/src/main", "app/src/main/", "./app/src/main/",
+                  "app//src/main", "app\\src\\main", ".", "./", ""):
+        check(f"{entry!r} covers {rel}", mark.under_allowed(rel, [entry]))
+        check(f"and the service reads {entry!r} the same way",
+              mark.Markers(Path("."), allowed=[entry]).allowed(rel))
+    check("a path written with ./ is the same path",
+          mark.under_allowed("./app/src/main/kotlin/A.kt", ["app/src/main"]))
+    check("and the folder beside it is still outside",
+          not mark.under_allowed("core/src/main/A.kt", ["./app/src/main"]))
+    check("no list allows every place", mark.Markers(Path(".")).allowed("anything/A.kt"))
+
+
+def test_mark_proposes_the_same_rows_for_dot_slash(tmp_path):
+    """The run #839 describes: the same config with `./` in front of the
+    folder marks the same places."""
+    write(tmp_path, "app/src/main/AndroidManifest.xml", manifest(LAUNCHER, application=""))
+    rel = "app/src/main/java/com/example/app/MainActivity.kt"
+    write(tmp_path, rel, (
+        "class MainActivity : ComponentActivity() {\n"
+        "    override fun onCreate(savedInstanceState: Bundle?) {\n"
+        "        super.onCreate(savedInstanceState)\n"
+        "    }\n"
+        "}\n"))
+    config = tmp_path / "echolot.yml"
+    rows = {}
+    for allowed in ('["app/src/main"]', '["./app/src/main"]'):
+        config.write_text(f"instrumentation:\n  allowed: {allowed}\n", encoding="utf-8")
+        code, out, err = run("mark", "--root", str(tmp_path), "-c", str(config))
+        check(f"allowed: {allowed} exits 0", code == 0, out + err)
+        rows[allowed] = [ln for ln in out.splitlines() if ln.lstrip().startswith("+")]
+    check("a row to apply", rows['["app/src/main"]'], rows)
+    check("the same rows for both spellings",
+          rows['["app/src/main"]'] == rows['["./app/src/main"]'], rows)
 
 
 def test_a_frame_outside_allowed_is_shown_not_dropped(tmp_path):

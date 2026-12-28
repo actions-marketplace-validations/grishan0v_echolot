@@ -1,6 +1,6 @@
 # Publishing to PyPI
 
-[← Docs index](README.md) · [README](../README.md)
+[← Docs index](README.md) · [README](../README.md) · **English** · [Русский](ru/publishing.md)
 
 A release is a git tag. `.github/workflows/publish.yml` builds the sdist and
 wheel on the tag, uploads them with PyPI Trusted Publishing — no API token is
@@ -41,11 +41,14 @@ values:
 `.github/workflows/checks.yml` runs on every pull request into `main`, and on
 `main` after a merge: `pytest` with the coverage gate, on 3.10 and 3.14 for a
 pull request and on all five versions the classifiers claim for `main`,
-written out again by hand; `ruff check echolot tests action` beside pytest on
-3.14; and a `package` job that looks at the README three ways, builds the
-artefacts and installs them. The `protect-main` ruleset requires two of those
-to pass before a merge: `checks`, which passes only when every Python version
-that ran passed, the linter with them, and `package`. A break that only 3.11,
+written out again by hand; `ruff check .` and `vulture` beside
+pytest on 3.14; on a pull request's 3.14 leg, `diff-cover`, which puts a
+warning on each line the pull request changed that no test ran and fails the
+leg when fewer than 80% of the changed lines ran; and a `package` job that
+looks at the README three ways, builds the artefacts and installs them. The
+`protect-main` ruleset requires two of those to pass before a merge: `checks`,
+which passes only when every Python version that ran passed, the linter with
+them, and `package`. A break that only 3.11,
 3.12 or 3.13 has shows up on `main` after the merge, so look at the run there
 before cutting a tag.
 
@@ -62,7 +65,7 @@ What it checks, and why each is separate:
 | `readme_renderer` over README.md | image addresses the sanitiser strips, arriving as empty boxes |
 | no relative links in README.md | hrefs that resolve against `pypi.org` and 404 |
 | `python -m build` and `twine check` | broken packaging metadata |
-| the sdist and the wheel, each installed into a clean environment and run from outside the checkout: the shipped files counted, then `echolot --help` and `doctor -q` | a package without its detectors, its guide or its `.claude/` layer — package-data an editable install never reads, so nothing else would notice it missing |
+| the sdist and the wheel, each installed into a clean environment and run from outside the checkout: the shipped files counted, then `echolot --help` and `doctor -q --full` | a package without its detectors, its guide, its `.claude/` layer or the styles, scripts and fonts of its pages — package-data an editable install never reads, so nothing else would notice it missing |
 
 **`twine check` is not the render.** For a Markdown README it never opens the
 file: its `_RENDERERS` table maps `text/markdown` to `None` with the comment
@@ -74,6 +77,13 @@ that neither twine nor `readme_renderer` itself depends on.
 That distinction cost four releases: the licence badge pointed at a relative
 `LICENSE` path, which resolves against `pypi.org` and does not exist there,
 while every build stayed green.
+
+A pull request that changes a workflow or the root `action.yml` also runs
+`workflowlint`: actionlint, for whether GitHub can run each file as written,
+and zizmor, for what a file leaves open — a checkout that keeps the job's
+token in `.git/config`, a `pull_request_target` trigger, a pinned commit that
+exists only on a fork. `publish.yml`, the workflow PyPI trusts, is one of the
+files it reads, so a change to it is audited before a tag can run it.
 
 ## Cutting a release
 
@@ -88,7 +98,7 @@ after, on the commit the merge put there.
 #    .claude-plugin/marketplace.json ("v" + the version), and open a pull
 #    request into main (pyproject.toml reads the version from that attribute;
 #    tests/test_plugin.py fails until the four agree). Past 0.10.0, the
-#    action's `uses: grishan0v/echolot@...` lines in README.md and
+#    action's `uses: grishan0v/echolot@...` lines in
 #    docs/compare.md name the same tag; tests/test_action.py holds them
 # 2. once it is merged, tag the merged commit — the tag must be "v" + that
 #    version, the workflow checks
@@ -100,7 +110,7 @@ git push origin vX.Y.Z
 Watch the run under **Actions**. When it is green the package is at
 <https://pypi.org/project/echolot/>, `pipx install echolot` works, and the
 release is listed at <https://github.com/grishan0v/echolot/releases>. The
-generated notes list the pull requests merged since the previous tag, by
+generated notes list the pull requests merged since the previous release, by
 title, in the sections [below](#how-the-notes-are-grouped) — edit them in the
 GitHub UI if a version deserves a paragraph.
 
@@ -146,15 +156,33 @@ pull request goes under the first section whose label it carries.
 | Features | `enhancement` | a title opening with `feat:` or `perf:` |
 | Fixes | `bug` | `fix:` |
 | Documentation | `documentation` | `docs:` |
-| Maintenance | `maintenance`, `dependencies`, `github_actions` | `build:`, `chore:`, `ci:`, `refactor:`, `style:`, `test:`; dependabot puts the other two on its own pull requests |
-| Other | any other | a title with none of these types |
+| Maintenance | `maintenance`, `dependencies`, `github_actions` | `build:`, `chore:`, `ci:`, `refactor:`, `style:`, `test:`, `tests:`; dependabot puts the other two on its own pull requests |
+| Other | any other | a title with none of these types, closing no issue with one of these four kinds |
 
-`.github/workflows/labels.yml` sets the labels when a pull request is opened,
-again when its title changes, and once more when it is merged: the files it
-ended with are the ones that decide `detector`. The type may carry a scope and
-a `!`: `fix(report): …`, `feat!: …`. A title corrected from `feat:` to `fix:`
-moves the pull request from Features to Fixes. A title without one of these
-types gets no label from the workflow, and a label put on by hand stays.
+The `labels` job of `publish.yml` sets the labels when the tag is pushed, on
+every pull request merged since the previous release, and the `release` job
+writes the notes only once it has finished. The title a pull request has by
+then decides its kind, and the files it was merged with decide `detector`.
+The type may carry a scope and a `!`: `fix(report): …`, `feat!: …`. A title
+with one of these types puts that kind's label on and takes another kind's
+off, so a title corrected from `feat:` to `fix:` moves the pull request from
+Features to Fixes. A title without one of these types, such as one that
+opens with a scope alone, `compare: …`, takes the kind of the issues the pull
+request closes: their `enhancement`, `bug`, `documentation` or `maintenance`
+label goes on the pull request, and nothing comes off. An issue with none of
+the four has no say. When the issues name two kinds, or none, or the pull
+request closes none, the job leaves it as it is, and a pull request that
+already carries a kind's label keeps it without the issues being read. The
+job's log has a line for each pull request with its kind and where it came
+from — the title, an issue, a label already there — or why it has none.
+
+The previous release is the newest one whose tag the new tag contains. A
+patch released from a branch is newer than the last release from `main`, and
+the next tag from `main` does not contain it: the notes of 0.19.0 start at
+0.18.0, though 0.18.1 came out later. GitHub made the same choice for every
+release before the job existed. The job now makes it and hands it to the
+notes with `--notes-start-tag`, so the notes list exactly the pull requests
+it labelled.
 
 `detector` goes on and stays on. A fix to a detector lands under Detectors,
 because it changes what the report says about the same trace, and that is
@@ -165,13 +193,22 @@ Documentation is `docs/` and the README. `echolot/guide/` and
 change there is a feature or a fix.
 
 A pull request in the wrong section is fixed on the pull request, before the
-tag: correct the title, or the label. After the tag, edit the release's notes
-in the GitHub UI.
+tag: correct its title, or, for a title without one of these types, put the
+label on by hand or on the issue it closes. A kind's label put on by hand against the title's type
+comes off at the tag. After the tag, edit the release's notes in the GitHub
+UI.
 
-The workflow runs on `pull_request_target`, so a pull request from a fork or
-from dependabot gets its label too. That trigger's token can write, which is
-why the workflow reads the title and the list of files and never checks out
-the pull request's code; `tests/test_release_notes.py` holds it to that. The
+The labels are set at the release, and no workflow here runs on
+`pull_request_target`. That trigger hands a run started by anyone's pull
+request a token that can write, and from 2 December 2026 GitHub blocks it in
+a public repository unless an Actions policy in the repository's settings
+allows it; `labels.yml` ran on it until #1117. A pull request from a fork or
+from dependabot is labelled like any other, by the tag's own run. The job's
+token can write to pull requests, read the repository, and read issues for
+the labels of those a pull request closes, and nothing more: it checks out
+nothing, reads each title from the API as data, and
+`id-token`, PyPI's trust, stays with the `publish` job.
+`tests/test_release_notes.py` holds it to that and runs its program. The
 labels do not decide the version: the bump pull request says why a release is
 a minor or a patch.
 

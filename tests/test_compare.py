@@ -31,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tests.support import check  # noqa: E402
 
 from echolot import compare as compare_mod  # noqa: E402
+from echolot import moves  # noqa: E402
 from echolot import stats  # noqa: E402
 
 
@@ -290,6 +291,59 @@ def test_the_second_column_reaches_the_table() -> None:
         check(f"and it names {state}", f"| {state} |" in text, text)
 
 
+def test_an_older_report_s_thread_is_read_out_of_its_detail() -> None:
+    """`binder_txn` and `gc_pressure` named a row by `detail` until it began
+    to carry evidence: who answered a call, what a collection freed (#514).
+    The thread is `thread` since. An older report against a newer one would
+    be paired on `location` alone, and `gc_pressure`'s allocation wait on the
+    main thread would meet the same wait on another thread."""
+    def waits(identity: list[str], main: dict, other: dict) -> dict:
+        return report([det("gc_pressure", [main, other], identity=identity)])
+
+    before = waits(["location", "detail"],
+                   row("waitWhileAllocatingLocked", 100.0, metric="total_ms",
+                       detail="m.example.app"),
+                   row("waitWhileAllocatingLocked", 30.0, metric="total_ms",
+                       detail="RenderThread"))
+    main = row("waitWhileAllocatingLocked", 105.0, metric="total_ms",
+               detail="during Background concurrent copying GC 90%")
+    other = row("waitWhileAllocatingLocked", 300.0, metric="total_ms",
+                detail="during Background concurrent copying GC 40%")
+    main["thread"], other["thread"] = "m.example.app", "RenderThread"
+    after = waits(["location", "thread"], main, other)
+    cmp = compare(before, after)
+    by_thread = {r["detail"]: r for r in cmp["rows"]}
+
+    check("each thread's row is paired with its own",
+          sorted(by_thread) == ["thread RenderThread", "thread m.example.app"],
+          str(sorted(by_thread)))
+    check("the one that grew grew by its own number",
+          by_thread["thread RenderThread"]["change"] == "grew"
+          and by_thread["thread RenderThread"]["delta_ms"] == 270.0,
+          str(by_thread["thread RenderThread"]))
+    check("the main thread's held still",
+          by_thread["thread m.example.app"]["change"] == "steady",
+          str(by_thread["thread m.example.app"]))
+
+    calls = det("binder_txn", [row("m.example.app", 40.0, metric="total_ms",
+                                   detail="main thread")],
+                identity=["location", "detail"])
+    calls["below"] = {"floor_ms": 1.0, "rows": [
+        {"location": "OkHttp", "detail": "background", "count": 3, "total_ms": 9.0}]}
+    newer = row("m.example.app", 41.0, metric="total_ms",
+                detail="main thread · to system_server 94%")
+    newer["thread"] = "main thread"
+    gone = row("OkHttp", 60.0, metric="total_ms", detail="background · to system_server 100%")
+    gone["thread"] = "background"
+    cmp = compare(report([calls]),
+                  report([det("binder_txn", [newer, gone], identity=["location", "thread"])]))
+    by_loc = {r["location"]: r for r in cmp["rows"]}
+    check("binder_txn's main thread row meets its own",
+          by_loc["m.example.app"]["change"] == "steady", str(by_loc["m.example.app"]))
+    check("and a row kept under the bar is found there by its thread",
+          by_loc["OkHttp"]["change"] == "grew", str(by_loc["OkHttp"]))
+
+
 def test_a_row_that_only_one_side_has_is_still_new() -> None:
     """The pairing must not go the other way and match too much.
 
@@ -510,18 +564,23 @@ def test_resolves_is_where_the_verdict_turns() -> None:
 
     A run after minus a run before is the move of the medians plus what the
     two strayed from their own medians, so the interval is the strays' own,
-    moved along. A move of the medians just past `resolves` holds, and one
-    just short of it does not, whatever the runs.
+    moved along. It has to clear the floor (#506), so a move of the medians
+    just past the floor and `resolves` together holds, and one just short of
+    them does not, whatever the runs.
     """
     before = [16.3, 38.0, 47.3, 55.1, 78.3]
     shape = [33.9, 95.2, 121.9, 140.3, 209.9]
     reach = stats.resolves(before, shape)
+    floor = max(compare_mod.FLOOR_MS, compare_mod.FLOOR_RATIO * median(before))
     gap = median(shape) - median(before)
     for past, want in ((0.05, True), (-0.05, False)):
-        after = [y + reach + past - gap for y in shape]
+        after = [y + floor + reach + past - gap for y in shape]
         r = one_row(before, after)["rows"][0]
-        check(f"a move {past:+} ms from {reach} ms {'holds' if want else 'does not'}",
+        check(f"a move {past:+} ms from {floor} + {reach} ms "
+              f"{'holds' if want else 'does not'}",
               r["holds"] is want, str(r["shift"]))
+        check("and the floor it was held against is the row's",
+              r["shift"]["floor_ms"] == floor, str(r["shift"]))
 
 
 def test_one_set_resolves_the_same_both_ways() -> None:
@@ -550,6 +609,54 @@ def test_runs_needed_goes_by_the_square_root() -> None:
           stats.runs_needed(5, 5, 10.0, 12.0) is None)
     check("a move of nothing is never settled",
           stats.runs_needed(5, 5, 10.0, 0.0) is None)
+    check("what the strays may take is the room above the floor",
+          stats.runs_needed(5, 5, 10.0, 10.0, floor=5.0) == 20)
+    check("and a move no larger than the floor is never settled",
+          stats.runs_needed(5, 5, 1.0, 5.0, floor=5.0) is None)
+
+
+def test_more_runs_goes_to_the_smaller_side_when_that_is_fewer() -> None:
+    """Fifteen before and four after (#506).
+
+    "~N runs a side" read "~7 a side" where one more run after would do,
+    "~20 a side" where that meant thirty after, and a number in the
+    millions for a move far under what the runs resolve.
+    """
+    equal = 2 * 15 * 4 / 19
+    seven = 10.0 * math.sqrt(equal / 6.9)   # a move that needs 6.9 a side
+    check("~7 a side is one more after, with the fifteen before",
+          stats.runs_needed(15, 4, 10.0, seven) == 7
+          and stats.more_runs(15, 4, 10.0, seven) == {"before": 0, "after": 1},
+          str(stats.more_runs(15, 4, 10.0, seven)))
+    twenty = 10.0 * math.sqrt(equal / 19.9)
+    check("~20 a side is fewer runs in all than thirty after",
+          stats.more_runs(15, 4, 10.0, twenty) == {"before": 5, "after": 16},
+          str(stats.more_runs(15, 4, 10.0, twenty)))
+    check("and the same holds with the sides the other way",
+          stats.more_runs(4, 15, 10.0, seven) == {"before": 1, "after": 0},
+          str(stats.more_runs(4, 15, 10.0, seven)))
+    tiny = 10.0 * math.sqrt(equal / 1_595_306)
+    check("past a hundred a side there is no count",
+          stats.runs_needed(15, 4, 10.0, tiny) > stats.SETTLES_UP_TO
+          and stats.more_runs(15, 4, 10.0, tiny) is None)
+    check("and a move already resolved needs nothing",
+          stats.more_runs(15, 4, 10.0, 12.0) is None)
+
+
+def test_the_cell_says_how_many_more_runs_and_when_none_will_do() -> None:
+    """The Holds cell, from `more_runs`: one side, both, or neither."""
+    cell = compare_mod._holds
+    base = {"low_ms": -5.0, "high_ms": 40.0, "floor_ms": 5.0}
+    one = {"holds": False, "shift": {**base, "runs_needed": 7,
+                                     "more_runs": {"before": 0, "after": 1}}}
+    check("one more after", cell(one) == "no, -5.0 … +40.0 · ~1 more after", cell(one))
+    both = {"holds": False, "shift": {**base, "runs_needed": 20,
+                                      "more_runs": {"before": 5, "after": 16}}}
+    check("twenty a side", cell(both) == "no, -5.0 … +40.0 · ~20 runs a side", cell(both))
+    never = {"holds": False, "shift": {**base, "runs_needed": 1_595_306,
+                                       "more_runs": None}}
+    check("and a move more runs will not settle",
+          cell(never) == "no, -5.0 … +40.0 · more runs will not settle it", cell(never))
 
 
 def test_a_move_that_does_not_hold_says_how_many_runs() -> None:
@@ -560,11 +667,13 @@ def test_a_move_that_does_not_hold_says_how_many_runs() -> None:
     check("the move does not hold", r["holds"] is False, str(r))
     check("these runs resolve 88 ms upward", r["shift"]["resolves_ms"] == 88.0,
           str(r["shift"]))
-    check("so 74.6 needs about seven a side", r["shift"]["runs_needed"] == 7,
+    check("so 74.6, 69.6 past the 5 ms floor, needs about eight a side",
+          r["shift"]["runs_needed"] == 8, str(r["shift"]))
+    check("on both sides alike", r["shift"]["more_runs"] == {"before": 3, "after": 3},
           str(r["shift"]))
     text = compare_mod.to_markdown(cmp)
     check("and the cell says so",
-          "| no, -13.4 … +162.6 · ~7 runs a side |" in text, text)
+          "| no, -13.4 … +162.6 · ~8 runs a side |" in text, text)
 
     held = one_row([10.4, 11.3, 12.1, 13.0, 14.0],
                    [843.4, 861.0, 883.4, 897.2, 923.4])["rows"][0]
@@ -634,13 +743,35 @@ def test_anchor_never_matched() -> None:
 
 
 def test_config_and_defaults() -> None:
-    before = report([det("d", [row("A", 100.0)])],
+    before = report([det("d", [row("A", 100.0)], params={"min_slice_ms": 8})],
                     config={"sha": "aaaa", "defaults": False})
-    after = report([det("d", [row("A", 100.0)])],
+    after = report([det("d", [row("A", 100.0)], params={"min_slice_ms": 16})],
                    config={"sha": "bbbb", "defaults": True})
     w = warned(compare(before, after))
     check("an edited config is a warning", "config" in w, str(w))
     check("--defaults on one side only is a warning", "defaults" in w, str(w))
+
+
+def test_defaults_that_ran_the_same_thresholds_are_quiet() -> None:
+    """#820: a config with no `detectors:` section has the built-in
+    thresholds, so `--defaults` on one side changed nothing either measured."""
+    same = {"min_slice_ms": 16}
+    before = report([det("d", [row("A", 100.0)], params=same)],
+                    config={"sha": "aaaa", "defaults": True})
+    after = report([det("d", [row("A", 100.0)], params=same)],
+                   config={"sha": "aaaa", "defaults": False})
+    cmp = compare(before, after)
+    check("no defaults warning", "defaults" not in warned(cmp), str(warned(cmp)))
+    reading = moves.read(before, after, cmp)
+    check("and no 'Not recorded alike' for it", not any(
+        "defaults" in n.get("warnings", []) for n in reading["notes"]), reading["notes"])
+    turned_off = report([], config={"sha": "aaaa", "defaults": False})
+    check("a detector the config turned off is a difference",
+          "defaults" in warned(compare(before, turned_off)), str(warned(compare(before, turned_off))))
+    old = {"id": "d", "title": "d", "why": "", "rows": [], "error": None}
+    check("a report that keeps no thresholds leaves the flag to go by",
+          "defaults" in warned(compare(report([old], config={"sha": "aaaa", "defaults": True}),
+                                       report([old], config={"sha": "aaaa", "defaults": False}))))
 
 
 def test_unequal_repeats() -> None:
@@ -907,21 +1038,23 @@ def test_end_to_end(tmp_path: Path) -> None:
     about the contract between the two commands. This is the case that fails
     when a column is renamed on one side only.
     """
+    from echolot import fixture
+
     env = dict(os.environ, ECHOLOT_NO_RECORD="1")
-    trace = tmp_path / "fixture.perfetto-trace"
-    run = subprocess.run([sys.executable, "-m", "echolot.fixture", str(trace)],
-                         capture_output=True, text=True, env=env)
-    if run.returncode != 0:
-        check("the fixture builds", False, run.stderr[-300:])
-        return
+    # Three recordings, not one named three times: `analyze` counts one
+    # recording once (#565), and the spread needs repeats.
+    traces = []
+    for i, build in enumerate(({}, {"composables": False}, {"crowded": True})):
+        trace = tmp_path / f"fixture{i}.perfetto-trace"
+        trace.write_bytes(fixture.build(**build))
+        traces.append(str(trace))
     (tmp_path / "echolot.yml").write_text(FIXTURE_CONFIG, encoding="utf-8")
 
     def cli(*argv) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "-m", "echolot.main", *argv],
                               capture_output=True, text=True, cwd=tmp_path, env=env)
 
-    done = cli("analyze", str(trace), str(trace), str(trace),
-               "-c", "echolot.yml")
+    done = cli("analyze", *traces, "-c", "echolot.yml")
     if done.returncode != 0:
         check("analyze runs on the fixture", False, done.stderr[-400:])
         return
@@ -937,18 +1070,19 @@ def test_end_to_end(tmp_path: Path) -> None:
               len(band["values"]) == int(banded[0]["runs"].split("/")[0]),
               f"{band['values']} vs {banded[0]['runs']}")
 
-    # The same report with one worker renamed: a real report shape going
-    # through the family pass.
+    # The same report with the worker named as a report from before #504
+    # named it, with its number: a real report shape going through the
+    # family pass. The merge itself already folds the number.
     before = tmp_path / "before.json"
     before.write_text(json.dumps(written), encoding="utf-8")
     after = json.loads(json.dumps(written))
     for d in after["detectors"]:
         for r in d["rows"]:
-            r["location"] = r["location"].replace("DefaultDispatcher-worker-1",
+            r["location"] = r["location"].replace("DefaultDispatcher-worker-#",
                                                   "DefaultDispatcher-worker-3")
     (tmp_path / "after.json").write_text(json.dumps(after), encoding="utf-8")
 
-    done = cli("compare", "before.json", "after.json", "-c", "echolot.yml")
+    done = cli("compare", "before.json", "after.json", "-c", "echolot.yml", "-o", ".echolot/out")
     check("compare exits 0", done.returncode == 0, done.stderr[-400:])
     check("and writes both files",
           (tmp_path / ".echolot/out/comparison.json").exists()
@@ -986,7 +1120,7 @@ def test_a_trace_without_the_sources_compares_as_unmeasured(
     from echolot import fixture, selftest
     from echolot import report as report_mod
     from echolot.config import Config
-    from echolot.main import analyze_trace
+    from echolot.analyze import analyze_trace
 
     trace = tmp_path / "bare.perfetto-trace"
     trace.write_bytes(fixture.build(environment=False))
@@ -1136,8 +1270,71 @@ def test_an_unmeasured_side_is_never_called_cool() -> None:
     hot = report([det("d", [row("A", 140.0)])], environment=env(1800.0, throttled=True))
     unmeasured = report([det("d", [row("A", 100.0)])],
                         environment=env(None, throttled=None))
-    w = warned(compare(hot, unmeasured))
+    cmp = compare(hot, unmeasured)
+    w = warned(cmp)
     check("no claim about the side that was not measured",
           "environment-thermal" not in w, str(w))
     check("and the missing platform state is still said",
           "environment" in w, str(w))
+    # What the measured side says of itself is a fact either way, and
+    # silence there was the riskiest case (#533): one sentence of its own,
+    # which says the other side cannot be ruled out rather than that it ran cool.
+    said = " ".join(x["text"] for x in cmp["warnings"]
+                    if x["id"] == "environment-thermal-one-side")
+    check("the throttling said, on its own id",
+          "throttled the device during the before round" in said
+          and "cannot be ruled out there" in said and "not the other" not in said,
+          cmp["warnings"])
+
+
+# --- a row under the bar on the other side (#715) ---------------------------------------
+
+
+def _binder(total, runs, max_ms=26.0):
+    values = [total - 4.0, total, total + 4.0][:runs]
+    return {"location": "com.example.app", "thread": "main thread", "count": 87, "total_ms": total,
+            "max_ms": max_ms, "runs": f"{runs}/{runs}",
+            "spread": {"total_ms": {"min": min(values), "max": max(values), "values": values}}}
+
+
+def _binder_report(rows, below):
+    d = det("binder_txn", rows, identity=["location", "thread"])
+    if below is not None:
+        d["below"] = {"floor_ms": 5.0, "rows": below}
+    return report([d])
+
+
+def test_a_row_still_there_under_the_bar_after_is_judged_on_what_it_measured() -> None:
+    """#715: 111 ms of calls before, 83 ms after with none over 14.4 ms, read
+    as gone and the whole 111 ms saved."""
+    before = _binder_report([_binder(110.0, 3)], [])
+    after = _binder_report([], [_binder(83.0, 3, max_ms=4.1)])
+    cmp = compare(before, after)
+    got = cmp["rows"][0]
+    check("shrank by what it measured, not gone with its whole total",
+          got["change"] == compare_mod.SHRANK and got["delta_ms"] == -27.0, got)
+    check("and the side it was found under the bar on is named", got["under_bar"] == "after", got)
+    check("the counts say so", cmp["summary"]["vanished"] == 0 and cmp["summary"]["moved"] == 1,
+          cmp["summary"])
+    md = compare_mod.to_markdown(cmp)
+    check("the table marks the cell", "*(under the bar)*" in md and "**gone**" not in md, md)
+
+
+def test_a_row_under_the_bar_before_is_not_new() -> None:
+    before = _binder_report([], [_binder(83.0, 3, max_ms=4.1)])
+    after = _binder_report([_binder(110.0, 3)], [])
+    got = compare(before, after)["rows"][0]
+    check("grew, from under the bar", got["change"] == compare_mod.GREW and got["under_bar"] == "before"
+          and got["delta_ms"] == 27.0, got)
+
+
+def test_a_row_not_under_the_bar_either_is_gone_and_an_old_report_is_read_as_before() -> None:
+    before = _binder_report([_binder(110.0, 3)], [])
+    gone = compare(before, _binder_report([], []))["rows"][0]
+    check("not found with the thresholds open: gone", gone["change"] == compare_mod.VANISHED
+          and "under_bar" not in gone and gone["delta_ms"] == -110.0, gone)
+    old = compare(before, _binder_report([], None))["rows"][0]
+    check("a side that did not look under its bar cannot say otherwise", old["change"] == compare_mod.VANISHED, old)
+    other = compare(before, _binder_report([], [{**_binder(83.0, 3), "location": "com.example.app:bg"}]))
+    check("only the same thing is looked up", [r["change"] for r in other["rows"]] == [compare_mod.VANISHED],
+          other["rows"])

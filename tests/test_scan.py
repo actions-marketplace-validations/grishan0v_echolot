@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from echolot import scan  # noqa: E402
+from echolot.config import Config  # noqa: E402
 from echolot.main import main  # noqa: E402
 from tests.support import check  # noqa: E402
 
@@ -52,6 +53,7 @@ android {
       debuggable = false
       profileable = true
       minifyEnabled = false
+      signingConfig signingConfigs.debug
     }
     release { minifyEnabled = true }
   }
@@ -68,7 +70,9 @@ android {
     }
     buildTypes {
         getByName("debug") { isDebuggable = true }
-        create("benchmark") { initWith(getByName("release")); isDebuggable = false; isProfileable = true }
+        create("benchmark") {
+            initWith(getByName("release")); signingConfig = signingConfigs.getByName("debug")
+            isDebuggable = false; isProfileable = true }
     }
 }
 """
@@ -124,12 +128,22 @@ class StartupBenchmark {
 """
 
 
+DEPENDENCIES = """
+dependencies {
+  implementation project(':core')
+  implementation project(':feature:home')
+  implementation project(':feature:cart')
+}
+"""
+
+
 def repo(root: Path, script: str = GROOVY) -> Path:
     (root / "settings.gradle").write_text("", encoding="utf-8")
     (root / "build.gradle").write_text("", encoding="utf-8")
     app = root / "app"
     (app / "src/main/java/com/example/app").mkdir(parents=True)
-    (app / "build.gradle").write_text(script, encoding="utf-8")
+    # The libraries the app is built from: `instrumentation.allowed` holds them.
+    (app / "build.gradle").write_text(script + DEPENDENCIES, encoding="utf-8")
     (app / "src/main/AndroidManifest.xml").write_text(MANIFEST, encoding="utf-8")
     (app / "src/main/java/com/example/app/App.kt").write_text("package com.example.app\nclass App\n", encoding="utf-8")
     for module in ("feature/home", "feature/cart", "core"):
@@ -210,9 +224,13 @@ def test_the_skeleton_names_its_sources(tmp_path):
     facts = scan.describe(repo(tmp_path), devices=False)
     text = "\n".join(scan.skeleton(facts))
     check("the package of the preferred variant", "package: com.example.app.beta" in text, text)
-    check("the process as a glob", 'process: "com.example.app.beta*"' in text, text)
+    # Its debug build installs beside it as `com.example.app.beta.debug` (#1113).
+    check("the process by its exact name", 'process: "com.example.app.beta"\n' in text
+          and "another variant's, `com.example.app.beta.debug` (betaDebug), begins with it" in text,
+          text)
     check("the evidence names the script and the variant", "app/build.gradle, variant betaBenchmark" in text, text)
-    check("the scenario after the test", "name: startupToHome" in text, text)
+    # Named after what its filter runs: the class, both of whose tests run (#1045).
+    check("the scenario after the class its filter runs", "name: StartupBenchmark" in text, text)
     check("the end anchor from the metric", 'end: {name: "home_shown"' in text, text)
     check("the gradle task and the class", ':benchmark:connectedBetaBenchmarkAndroidTest' in text
           and "class=com.example.benchmark.StartupBenchmark" in text, text)
@@ -247,3 +265,56 @@ def test_the_command_prints_the_facts_and_the_json(tmp_path):
     got = json.loads(out.getvalue())
     check("json with the same facts", got["app"]["application_id"] == "com.example.app"
           and got["benchmarks"][0]["module"] == ":benchmark", list(got))
+
+
+# --- the launch scenario, where an end had to be picked (#446) -----------------------
+
+def test_an_app_with_no_benchmark_gets_the_launch_window_and_no_question(tmp_path):
+    root = repo(tmp_path)
+    (root / "benchmark/src/main/java/com/example/benchmark/StartupBenchmark.kt").unlink()
+    facts = scan.describe(root, devices=False)
+    lines = scan.skeleton(facts)
+    text = "\n".join(lines)
+    check("the window is the launch, read off the manifest's launcher",
+          "  window: {name: launch, _source: derived," in text
+          and f"the launcher Activity {facts.app['launcher']} in {facts.app['manifest']}" in text,
+          text)
+    check("the evidence says the trace decides the end", "the trace decides the end" in text
+          and "reportFullyDrawn" in text and "window.defined_by" in text, text)
+    check("no anchor beside it, and no question mark",
+          not [line for line in lines if line.startswith(("  start:", "  end:"))]
+          and '"?"' not in text, text)
+    check("with the runner that starts the launcher", "mode: launch" in text, text)
+    path = tmp_path / "echolot.yml"
+    path.write_text(text + "\n", encoding="utf-8")
+    cfg = Config.load(path)
+    check("and the skeleton loads as it is written",
+          (cfg.scenario_name, cfg.scenario_window, cfg.runner["mode"])
+          == ("coldStart", "launch", "launch"), cfg.raw["scenario"])
+
+
+def test_a_benchmark_keeps_its_anchors(tmp_path):
+    facts = scan.describe(repo(tmp_path), devices=False)
+    text = "\n".join(scan.skeleton(facts))
+    check("a section metric is still the end, after bindApplication",
+          'start: {name: "bindApplication", _source: default}' in text
+          and 'end: {name: "home_shown"' in text and "window:" not in text, text)
+    # `StartupMode` says how each repeat begins, and not that the launch is
+    # what is measured. A class that measures it gets the launch window
+    # (#458, test_scan_startup_benchmark.py).
+    for cls in facts.benchmarks[0]["classes"]:
+        cls.update(metrics=[], measures_launch=False, kind=scan.STARTUP_MODE)
+    text = "\n".join(scan.skeleton(facts))
+    check("and one that only sets StartupMode still asks for an end: what it drives may "
+          "be no launch", 'end: {name: "?", _source: default' in text and "window:" not in text,
+          text)
+
+
+def test_a_tree_with_no_launcher_still_asks_for_an_end(tmp_path):
+    root = repo(tmp_path)
+    (root / "benchmark/src/main/java/com/example/benchmark/StartupBenchmark.kt").unlink()
+    facts = scan.describe(root, devices=False)
+    facts.app = None
+    text = "\n".join(scan.skeleton(facts))
+    check("nothing to launch, so nothing to take the window from",
+          'end: {name: "?", _source: default' in text and "window:" not in text, text)

@@ -21,14 +21,36 @@ FROM process
 WHERE upid = {{upid}};
 
 -- Every slice of our process, tied to its thread.
-DROP VIEW IF EXISTS _slice;
-CREATE VIEW _slice AS
+--
+-- A table, built once, and not a view: a view is not kept anywhere, and the
+-- join under it ran again for every query that named it — _window, the
+-- anchors, _slice_win, and each detector through _slice_win (#486). See the
+-- head of window.sql. A PERFETTO TABLE is trace_processor's own columnar
+-- table, and scans faster than a plain CREATE TABLE.
+--
+-- A slice whose end the trace lost (`_lost_end`, made by analyze.py's
+-- `_lost_ends` before this runs) ends where the thread's record shows it
+-- ended, and everything the thread recorded after that is one level less
+-- deep than trace_processor nested it: a frame's lost end put every later
+-- frame of the recording inside it, and `depth = 0`, which `anr_risk` and
+-- `uninstrumented_cpu` read as "no message open", was never true again.
+-- One its thread died inside ends where the thread died, and has nothing
+-- after it to move: a frame the process was killed inside ran to the end of
+-- the trace, and so did the window (#1071).
+-- Only a slice after the first such end is looked up, so a trace with none
+-- costs nothing here.
+DROP TABLE IF EXISTS _slice;
+CREATE PERFETTO TABLE _slice AS
 SELECT
     s.id            AS slice_id,
     s.ts            AS ts,
-    s.dur           AS dur,
+    COALESCE(le.end_ts - s.ts, s.dur) AS dur,
     s.name          AS name,
-    s.depth         AS depth,
+    CASE WHEN s.ts >= (SELECT MIN(end_ts) FROM _lost_end)
+         THEN s.depth - (SELECT COUNT(*) FROM _lost_end l
+                         WHERE l.track_id = s.track_id AND l.end_ts <= s.ts
+                           AND l.depth < s.depth)
+         ELSE s.depth END AS depth,
     t.utid          AS utid,
     t.tid           AS tid,
     t.name          AS thread_name,
@@ -36,7 +58,8 @@ SELECT
 FROM slice s
 JOIN thread_track tt ON s.track_id = tt.id
 JOIN thread t        ON tt.utid = t.utid
-JOIN _proc p         ON t.upid = p.upid;
+JOIN _proc p         ON t.upid = p.upid
+LEFT JOIN _lost_end le ON le.slice_id = s.id;
 
 -- The application's own async sections. `Trace.beginAsyncSection` — what
 -- androidx.tracing writes for work that starts on one thread and ends on
@@ -85,7 +108,8 @@ SELECT ts, dur, name FROM _aslice;
 DROP VIEW IF EXISTS _win_start;
 CREATE VIEW _win_start AS
 SELECT COALESCE(
-    (SELECT MIN(ts) FROM _anchor WHERE name GLOB '{{scenario_start}}'),
+    (SELECT MIN(ts) FROM _anchor
+      WHERE (name = '{{scenario_start}}' OR name GLOB '{{scenario_start}}')),
     (SELECT MIN(ts) FROM _slice)
 ) AS ts;
 
@@ -96,7 +120,10 @@ SELECT COALESCE(
 -- process's first slice to where its last one ends.
 --
 -- A slice still open when the recording stopped (dur = -1) ends with the
--- trace, here as in window.sql. Read as zero long, an end anchor that never
+-- trace, here as in window.sql; one whose end the trace lost, or whose
+-- thread died inside it, has its end from `_lost_end` in `_slice` already,
+-- so a process killed in the middle of a frame closes the window where it
+-- died rather than where the recording stopped. Read as zero long, an end anchor that never
 -- closed cut the window off where the scenario got stuck, with the stall
 -- itself outside it; and with no end anchor, a main thread that went into a
 -- lock wait as the rest of the process fell quiet got a window that closed
@@ -109,7 +136,7 @@ SELECT
         (SELECT CASE WHEN a.dur < 0 THEN (SELECT end_ts FROM trace_bounds)
                      ELSE a.ts + a.dur END
            FROM _anchor a
-          WHERE a.name GLOB '{{scenario_end}}'
+          WHERE (a.name = '{{scenario_end}}' OR a.name GLOB '{{scenario_end}}')
             AND a.ts >= (SELECT ts FROM _win_start)
           ORDER BY a.ts
           LIMIT 1),

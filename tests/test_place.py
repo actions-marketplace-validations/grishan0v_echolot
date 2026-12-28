@@ -14,7 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from echolot import place  # noqa: E402
-from echolot import report as report_mod  # noqa: E402
+from echolot import render as render_mod  # noqa: E402
 from tests import lockapp  # noqa: E402
 from tests.support import check  # noqa: E402
 
@@ -204,7 +204,7 @@ def test_annotate_places_both_sides_and_a_class_location(tmp_path):
     check("a slice name is not a class", "places" not in block[2], block[2])
 
     # And the markdown shows the column, before the evidence.
-    text = report_mod._table(rep["detectors"][0]["rows"])
+    text = render_mod._table(rep["detectors"][0]["rows"])
     head = text.splitlines()[0]
     check("the column is there", "In the code" in head, head)
     check("before the evidence", head.index("In the code") < head.index("Evidence"), head)
@@ -294,8 +294,11 @@ def test_a_minified_lock_is_placed_where_the_mapping_says(tmp_path):
               == "owner at Store.java:10 · blocked at Store.java:17", row["code"])
         check(f"{build}: the evidence stays as the runtime wrote it",
               row["detail"] == lockapp.SLICE[build], row["detail"])
+        # The build that names its files after its mapping says this is it.
+        mine = {"matched_map_id": lockapp.MAP_ID.removeprefix("r8-map-id-")} \
+            if build == "default" else {}
         check(f"{build}: the report counts them", rep["retrace"]
-              == {"frames": 2, "outside": 0}, rep.get("retrace"))
+              == {"frames": 2, "outside": 0, **mine}, rep.get("retrace"))
 
 
 def test_a_lock_slice_with_no_line_is_placed_at_the_methods_r8_kept(tmp_path):
@@ -333,39 +336,95 @@ def test_a_frame_of_the_platform_is_not_asked_of_the_mapping(tmp_path):
     check("nothing to count", "retrace" not in rep, rep)
 
 
+# Both classes under another build's numbering: the worker's `run` has no
+# line 6, the main thread's lambda no line 3.
+OTHER = ("com.example.locks.Holder -> a.a:\n"
+         "    1:2:void run():19:20 -> run\n"
+         "com.example.locks.MainActivity$$ExternalSyntheticLambda0 -> a.b:\n"
+         "    1:1:void com.example.locks.MainActivity.freeze():21:21 -> run\n")
+
+
 def test_another_builds_mapping_is_told_by_the_frames_it_has_no_place_for(tmp_path):
-    # The worker's class is there under another build's numbering: its `run`
-    # has no line 6. The main thread's class is not there at all.
-    other = ("com.example.locks.Holder -> a.a:\n"
-             "    1:2:void run():19:20 -> run\n")
     root = lockapp.checkout(tmp_path / "app")
     rep = lock_report(lockapp.SLICE["lines"])
-    place.annotate(rep, root, mapping_file(tmp_path, other))
+    place.annotate(rep, root, mapping_file(tmp_path, OTHER))
     row = rep["detectors"][0]["rows"][0]
     owner = row["places"][0]
     check("the class comes back, the method keeps R8's name, and no line",
           (owner["symbol"], owner["line"], owner.get("retraced"))
           == ("com.example.locks.Holder.run", None, True), owner)
-    check("counted", rep["retrace"] == {"frames": 1, "outside": 1}, rep.get("retrace"))
-    text = "\n".join(report_mod._retrace_lines(rep["retrace"]))
+    check("counted", rep["retrace"] == {"frames": 2, "outside": 2}, rep.get("retrace"))
+    text = "\n".join(render_mod._retrace_lines(rep["retrace"]))
     check("and the header says check the mapping", text.startswith("> ⚠️")
-          and "1 of the 1 frames" in text and "another build" in text, text)
+          and "2 of the 2 frames" in text and "another build" in text, text)
+
+
+# --- a line the build's own mapping has no range for (#913) -------------------
+
+# The main thread's frame in the synthetic lambda, at a line R8 wrote no
+# range for: its `run` has lines 1 to 6. The worker's frame is where it was.
+HOLE = {"lines": lockapp.SLICE["lines"].replace("a.b.run()(SourceFile:3)",
+                                                "a.b.run()(SourceFile:7)"),
+        "default": lockapp.SLICE["default"].replace(f"a.b.run()({lockapp.MAP_ID}:3)",
+                                                    f"a.b.run()({lockapp.MAP_ID}:7)")}
+
+
+def test_one_frame_the_right_mapping_has_no_place_for_is_not_a_warning(tmp_path):
+    root = lockapp.checkout(tmp_path / "app")
+    rep = lock_report(HOLE["lines"])
+    place.annotate(rep, root, mapping_file(tmp_path, lockapp.MAPPING))
+    row = rep["detectors"][0]["rows"][0]
+    roles = {p["role"]: p for p in row["places"]}
+    check("the worker named back by its line, the main thread by its class",
+          (roles["owner"]["symbol"], roles["owner"]["line"], roles["blocked"]["symbol"],
+           roles["blocked"]["line"])
+          == ("com.example.locks.Store.hold", 10,
+              "com.example.locks.MainActivity$$ExternalSyntheticLambda0.run", None), roles)
+    check("counted, half of the frames", rep["retrace"] == {"frames": 2, "outside": 1},
+          rep.get("retrace"))
+    text = "\n".join(render_mod._retrace_lines(rep["retrace"]))
+    check("said, not warned about: one frame says nothing about the build",
+          not text.startswith(">") and "1 had no place in it and keeps" in text
+          and "says nothing about the build" in text and "another build's" not in text, text)
+
+
+def test_frames_named_after_the_mapping_are_its_builds_whatever_it_misses(tmp_path):
+    root = lockapp.checkout(tmp_path / "app")
+    rep = lock_report(HOLE["default"])
+    place.annotate(rep, root, mapping_file(tmp_path, lockapp.DEFAULT))
+    mine = lockapp.MAP_ID.removeprefix("r8-map-id-")
+    check("counted, with the id the frames and the mapping share",
+          rep["retrace"] == {"frames": 2, "outside": 1, "matched_map_id": mine},
+          rep.get("retrace"))
+    text = "\n".join(render_mod._retrace_lines(rep["retrace"]))
+    check("the header says it is this build's, by its id",
+          not text.startswith(">") and "1 had no place in it" in text
+          and "`4393c57b0c71…`, so it is this build's" in text, text)
+    # Both frames in a hole would be a warning from a mapping with no id.
+    both = {"frames": 2, "outside": 2}
+    check("the id settles it however many it misses",
+          not render_mod._retrace_lines({**both, "matched_map_id": mine})[0].startswith(">")
+          and render_mod._retrace_lines(both)[0].startswith("> ⚠️"))
 
 
 def test_the_header_says_what_the_mapping_made_of_the_lock_frames():
     check("nothing without a mapping, or with nothing R8 wrote",
-          report_mod._retrace_lines(None) == []
-          and report_mod._retrace_lines({"frames": 0, "outside": 0}) == [])
-    lines = report_mod._retrace_lines({"frames": 4, "outside": 0})
+          render_mod._retrace_lines(None) == []
+          and render_mod._retrace_lines({"frames": 0, "outside": 0}) == [])
+    lines = render_mod._retrace_lines({"frames": 4, "outside": 0})
     check("one plain line: why `code` and the evidence name it differently",
           len(lines) == 1 and not lines[0].startswith(">")
           and "named back the 4 frames" in lines[0] and "as recorded" in lines[0], lines)
-    lines = report_mod._retrace_lines({"frames": 40, "outside": 1})
+    lines = render_mod._retrace_lines({"frames": 40, "outside": 2})
     check("a frame or two out of many is said, not warned about",
-          len(lines) == 1 and not lines[0].startswith(">") and "1 had no place" in lines[0],
+          len(lines) == 1 and not lines[0].startswith(">") and "2 had no place" in lines[0],
           lines)
-    check("a tenth is a warning",
-          report_mod._retrace_lines({"frames": 10, "outside": 1})[0].startswith("> ⚠️"))
+    for frames in (1, 2, 10):
+        check(f"one frame of {frames} is never a warning",
+              not render_mod._retrace_lines({"frames": frames, "outside": 1})[0].startswith(">"))
+    check("two, and a tenth, are",
+          render_mod._retrace_lines({"frames": 20, "outside": 2})[0].startswith("> ⚠️")
+          and render_mod._retrace_lines({"frames": 2, "outside": 2})[0].startswith("> ⚠️"))
 
 
 # --- a mapping and a build that is not its own (#342) --------------------------
@@ -425,7 +484,7 @@ def test_frames_named_after_another_mapping_stay_as_recorded(tmp_path):
         "map_id": {"frames": lockapp.MAP_ID.removeprefix("r8-map-id-"),
                    "mapping": "c2d66c23dd18be785acf86ecf50d8d7c1abe10b6de3a101cc4f3f25f7dff18b6"}},
           rep["retrace"])
-    text = "\n".join(report_mod._retrace_lines(rep["retrace"]))
+    text = "\n".join(render_mod._retrace_lines(rep["retrace"]))
     check("and the header warns, with ids a reader can compare",
           text.startswith("> ⚠️") and "`4393c57b0c71…`" in text and "`c2d66c23dd18…`" in text, text)
 
@@ -495,3 +554,71 @@ def test_annotate_places_a_composable_at_its_declaration(tmp_path: Path) -> None
           and placed["places"][0]["file"]
           == "feature/feed/src/main/kotlin/com/example/app/ui/FeedScreen.kt", placed)
     check("and the library's is not in this checkout", "code" not in library, library)
+
+
+# --- the checkout the sources are read from (#499) ---------------------------
+
+def _config(where: Path, extra: str = ""):
+    from echolot.config import Config
+    where.mkdir(parents=True, exist_ok=True)
+    (where / "echolot.yml").write_text(
+        "project:\n  package: com.example\n" + extra
+        + "scenario:\n  name: s\n  start: {name: A}\n  end: {name: B}\n", encoding="utf-8")
+    return Config.load(where / "echolot.yml")
+
+
+def test_the_sources_are_the_configs_directory_then_project_root_then_root(tmp_path: Path) -> None:
+    from echolot.config import ConfigError
+    check("by default, the config's directory",
+          _config(tmp_path / "a").sources == (tmp_path / "a").resolve())
+    cfg = _config(tmp_path / "b" / "offline", "  root: ../checkout\n")
+    check("project.root, from the config's directory",
+          cfg.sources == (tmp_path / "b" / "checkout").resolve(), cfg.sources)
+    cfg.root_override = tmp_path / "elsewhere"
+    check("and analyze --root over both", cfg.sources == (tmp_path / "elsewhere").resolve(), cfg.sources)
+    try:
+        _ = _config(tmp_path / "c", "  root: [a, b]\n").sources
+        check("a project.root that is no path is refused", False)
+    except ConfigError as e:
+        check("a project.root that is no path is refused", "project.root must be a path" in str(e), e)
+
+
+def _contention() -> dict:
+    return {"detectors": [{"id": "monitor_contention", "rows": [
+        {"location": "Thread-3", "total_ms": 30.0, "detail": FIXTURE}]}]}
+
+
+def test_a_config_away_from_its_sources_says_nothing_was_placed(tmp_path: Path, capsys) -> None:
+    """#499: a config copied out of the checkout placed nothing, silently."""
+    from echolot import main as main_mod
+    cfg = _config(tmp_path / "offline")
+    rep = _contention()
+    place.annotate(rep, cfg.sources)
+    main_mod._say_no_sources(rep, cfg)
+    err = capsys.readouterr().err
+    check("stderr says so, and how to name the checkout",
+          "No Kotlin or Java sources under" in err and "1 row name code and none was placed" in err
+          and "--root" in err and "project.root" in err, err)
+    check("and the report keeps it", rep.get("no_sources", {}).get("rows") == 1, rep.get("no_sources"))
+    md = "\n".join(render_mod._no_sources_lines(rep["no_sources"]))
+    check("for its header", "No Kotlin or Java sources under" in md and "none was placed" in md, md)
+
+    (tmp_path / "checkout").mkdir()
+    cfg.root_override = checkout(tmp_path / "checkout")
+    rep = _contention()
+    placed = place.annotate(rep, cfg.sources)
+    main_mod._say_no_sources(rep, cfg)
+    check("with --root the same row is placed, and nothing is said",
+          placed == 1 and "no_sources" not in rep and not capsys.readouterr().err, rep)
+
+
+def test_composable_calls_with_no_sources_are_said_too(tmp_path: Path, capsys) -> None:
+    """#499: outside the checkout `composables` read as silent with 79 899 calls recorded."""
+    from echolot import main as main_mod
+    cfg = _config(tmp_path / "offline")
+    rep = {"detectors": [], "environment": {"compose_names": {"asked": True, "calls": 79899}}}
+    main_mod._say_no_sources(rep, cfg)
+    err = capsys.readouterr().err
+    check("the calls are named", "79899 composable calls were recorded" in err, err)
+    check("nothing is said of a report with nothing to place",
+          (main_mod._say_no_sources({"detectors": []}, cfg), capsys.readouterr().err)[1] == "")

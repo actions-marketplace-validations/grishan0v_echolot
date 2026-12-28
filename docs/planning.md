@@ -1,6 +1,6 @@
 # Planning
 
-[← Docs index](README.md) · [README](../README.md)
+[← Docs index](README.md) · [README](../README.md) · **English** · [Русский](ru/planning.md)
 
 Every improvement and every bug is a GitHub issue, and every open issue is a
 card on the [Echolot Roadmap](https://github.com/users/grishan0v/projects/1)
@@ -12,11 +12,33 @@ fields below are set by whoever maintains the tool.
 
 ## Filing an issue
 
-Open it from a template: **Feature request** for an improvement, **Bug report**
-for a bug. The template sets the label; an issue about documentation alone
-takes `documentation`. The sections of the feature template — the problem, the
-proposal, the alternatives, the effect on determinism — are what the issue is
-sorted by later, so a filled template is most of the work.
+An idea that is still rough can start in
+[Discussions → Ideas](https://github.com/grishan0v/echolot/discussions/categories/ideas).
+Once it is clear what to build, it becomes an issue, and the thread gets a
+link to it.
+
+Open an issue from a template: **Feature request** for an improvement,
+**Bug report** for a bug. The template sets the label; an issue about
+documentation alone takes `documentation`. The sections of the feature
+template — the problem, the proposal, how to check it, the alternatives, the effect on
+determinism — are what the issue is sorted by later, so a filled template is
+most of the work.
+
+Both templates also ask what the issue takes, and the answer becomes one of
+two labels. `no-device`: the repository alone is enough, the code, the tests
+and the traces the tests make. `needs-device`: somebody has to run something
+on a device, a real app or a recorded trace that is not in the repository.
+An issue opened without a template, from `gh` or the API, takes one of the
+two with `--label`; one opened with neither gets `needs-device` and a comment.
+The Copilot coding agent works on a hosted runner, with no device, so it stays
+assigned only to an issue that is `no-device`: the `device` workflow
+unassigns it from any other and says why. `no-device` also needs a way to
+check the change: a **How to check it** section, or for a bug **Reproduction
+details**, with something in it. The workflow takes the label off an issue
+without one, with a comment, and Copilot goes with it. When you assign
+Copilot, pick the `echolot-builder` agent from the list: it builds the issue
+test first and fills in the pull request's template
+([.github/agents/echolot-builder.agent.md](../.github/agents/echolot-builder.agent.md)).
 
 Before filing:
 
@@ -35,6 +57,14 @@ Before filing:
   shape of the thing, and the shape is the same under any name:
   `com.example.app`, `Store`, `collection_load`
   ([#105](https://github.com/grishan0v/echolot/pull/105)).
+- **Ask for one change, and say it one way.** One command, option, page or
+  setting, and what it does. A flag, a config key and a line on the start
+  page are three issues, linked as sub-issues of one parent. Where the
+  proposal would say "or" or "e.g." about what to build, the author chooses,
+  and the other way goes under Alternatives. **How to check it** names the
+  test that shows the change works. An agent that is handed several changes,
+  or a choice left open, reads the code and stops without building any of
+  them, as Copilot did on [#1424](https://github.com/grishan0v/echolot/issues/1424).
 - **Write it in English**, like everything else here.
 
 ## The four fields
@@ -147,7 +177,7 @@ The same steps with `gh`. The board needs the `project` scope on its token:
 `gh auth refresh -s project`.
 
 ```bash
-gh issue create --title "[Feature]: …" --label enhancement --body-file issue.md
+gh issue create --title "[Feature]: …" --label enhancement --label no-device --body-file issue.md
 gh project item-add 1 --owner grishan0v --url <issue URL>
 
 # the ids item-edit asks for

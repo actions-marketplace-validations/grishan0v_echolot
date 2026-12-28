@@ -26,7 +26,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from echolot.main import DETECTOR_DIR, parse_set  # noqa: E402
+from echolot.analyze import DETECTOR_DIR  # noqa: E402
+from echolot.main import parse_set  # noqa: E402
 from echolot.tp import load_detectors  # noqa: E402
 from tests.support import check  # noqa: E402
 
@@ -139,13 +140,28 @@ def test_one_bad_file_among_the_repeats_is_named(tmp_path, fixture_trace):
     refused(done, "cut-short.perfetto-trace", "leave it out")
 
 
+@pytest.mark.parametrize("verb", ["probe", "names", "analyze"])
+def test_a_gzip_that_ends_early_is_named(tmp_path, fixture_trace, verb):
+    """A compressed recording cut in transit: perfetto's client drops what
+    trace_processor says at the end of the file, the session opened with no
+    `process` table, and the first query ended all three in a traceback
+    (#578)."""
+    import gzip
+    (tmp_path / "echolot.yml").write_text(CONFIG, encoding="utf-8")
+    whole = gzip.compress(fixture_trace.read_bytes())
+    (tmp_path / "cut.perfetto-trace.gz").write_bytes(whole[:len(whole) // 2])
+    refused(cli(tmp_path, verb, "cut.perfetto-trace.gz"),
+            "cut.perfetto-trace.gz", "the gzip stream ends early")
+
+
 def test_a_mask_is_taken_as_typed(tmp_path, fixture_trace):
     """`*GC*` is a glob: the same shape as the shipped `*GC`, and a value."""
     (tmp_path / "echolot.yml").write_text(CONFIG, encoding="utf-8")
     done = cli(tmp_path, "analyze", str(fixture_trace),
                "--set", "gc_pressure.name_glob=*GC*")
     check("exit 0", done.returncode == 0, done.stderr[-800:])
-    report = json.loads((tmp_path / ".echolot" / "out" / "report.json").read_text(encoding="utf-8"))
+    # A run with --set is a look, beside the latest report (#922).
+    report = json.loads((tmp_path / ".echolot" / "out" / "look" / "report.json").read_text(encoding="utf-8"))
     gc = next(d for d in report["detectors"] if d["id"] == "gc_pressure")
     check("the mask reached the detector as typed",
           gc["params"]["name_glob"] == "*GC*" and gc["params_source"] == "cli", gc["params"])
@@ -184,3 +200,54 @@ def test_a_file_that_is_no_report_is_a_sentence(tmp_path, verb):
     for name in ("trace.perfetto-trace", "arr.json"):
         argv = [verb, name] + (["arr.json"] if verb == "compare" else [])
         refused(cli(tmp_path, *argv), name, "not a Marker Report")
+
+
+def _damaged(how: str) -> dict:
+    """A whole report with one part of it in a shape `analyze` never writes."""
+    from tests.test_report_page import known
+    data = known()
+    if how == "detectors":
+        data["detectors"] = "x"
+    elif how == "a detector":
+        data["detectors"][0] = "gc_pressure"
+    elif how == "rows":
+        data["detectors"][2]["rows"] = {"a": 1}
+    elif how == "a row":
+        data["detectors"][2]["rows"] = ["Sync Worker"]
+    elif how == "markers":
+        data["markers"] = {"rows": "x"}
+    elif how == "a newer schema":
+        data["schema"] = 3
+    elif how == "no schema number":
+        data["schema"] = "1"
+    return data
+
+
+@pytest.mark.parametrize("how, said", [
+    ("detectors", "`detectors` is text, not a list"),
+    ("a detector", "`detectors[0]` is text, not an object"),
+    ("rows", "`detectors[2].rows` is an object, not a list"),
+    ("a row", "`detectors[2].rows[0]` is text, not an object"),
+    ("markers", "`markers.rows` is text, not a list"),
+    ("a newer schema", "a newer echolot wrote it, in schema 3; this one reads schema 2"),
+    ("no schema number", "its schema number is text, not a whole number"),
+])
+@pytest.mark.parametrize("argv", [["report"], ["report", "--html"], ["report", "--json"], ["compare"]])
+def test_a_report_with_a_part_analyze_never_writes_is_a_sentence(tmp_path, how, said, argv):
+    """#555: a report whose detectors or rows are not lists ended `report`,
+    `report --html` and `compare` in a traceback. A schema this echolot does
+    not read is said the same way (#833)."""
+    (tmp_path / "bad.json").write_text(json.dumps(_damaged(how)), encoding="utf-8")
+    from tests.test_report_page import known
+    (tmp_path / "good.json").write_text(json.dumps(known()), encoding="utf-8")
+    names = ["good.json", "bad.json"] if argv == ["compare"] else ["bad.json"]
+    refused(cli(tmp_path, *argv[:1], *names, *argv[1:]), "bad.json", "does not read as a Marker Report",
+            said, "run `echolot analyze` again")
+
+
+def test_analyze_root_that_is_no_directory_is_a_sentence(tmp_path):
+    """#499: `analyze --root` names the checkout; one that is not there is said first."""
+    (tmp_path / "echolot.yml").write_text(CONFIG, encoding="utf-8")
+    (tmp_path / "t.perfetto-trace").write_bytes(NOT_A_TRACE)
+    refused(cli(tmp_path, "analyze", "--root", "nowhere", "t.perfetto-trace"),
+            "--root nowhere: no such directory")

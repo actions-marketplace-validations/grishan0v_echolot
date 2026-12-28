@@ -27,15 +27,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import files
+
 # Relative on purpose: every reader spells it `project / LOG_FILE`, and the
 # project is not always the working directory. `at()` below is what tells the
 # writer which one it is.
 LOG_DIR = Path(".echolot") / "log"
 LOG_FILE = LOG_DIR / "runs.jsonl"
+# What `echolot hook` refused while a hunt ran, a line each, and the subagents
+# it saw start on the loop's guide. A file of its own: a hook runs on every
+# tool call, and its lines are no runs of the tool (`hook.py`).
+HOOK_LOG = LOG_DIR / "hooks.jsonl"
 
 _facts: dict[str, Any] = {}
 _root: Path | None = None
 _reason: str | None = None
+_skipped = False
 
 
 def note(**facts: Any) -> None:
@@ -74,7 +81,7 @@ def at(root: Path | str | None) -> None:
     macrobenchmark's output directory, which is named after a build variant
     and a device model. Everything it leaves behind already follows the config
     that named the project rather than the working directory — the report
-    through `_out_dir`, the investigation through `_project_root`.
+    through `_out_dir`, the investigation through `project.resolve`.
 
     This file did not, and it was the only one. `LOG_DIR` is a relative path
     and it was resolved against whatever directory the command happened to run
@@ -85,6 +92,17 @@ def at(root: Path | str | None) -> None:
     """
     global _root
     _root = Path(root) if root is not None else None
+
+
+def skip() -> None:
+    """This run leaves no line.
+
+    `uninit` alone calls it, once it has taken `.echolot/` out of the
+    project: the line `main` writes after every command would create the
+    folder again the moment it went, with a log of one run in it (#562).
+    """
+    global _skipped
+    _skipped = True
 
 
 def log_file(root: Path | None = None) -> Path:
@@ -105,19 +123,22 @@ class isolated:
     """
 
     def __enter__(self):
-        global _reason
+        global _reason, _skipped
         self._saved = dict(_facts)
         self._saved_root = _root
         self._saved_reason = _reason
+        self._saved_skipped = _skipped
         _facts.clear()
         _reason = None
+        _skipped = False
         return self
 
     def __exit__(self, *exc):
-        global _reason
+        global _reason, _skipped
         _facts.clear()
         _facts.update(self._saved)
         _reason = self._saved_reason
+        _skipped = self._saved_skipped
         at(self._saved_root)
         return False
 
@@ -158,10 +179,52 @@ def version() -> str:
 _version = version   # the name the rest of this module uses
 
 
+# Where an agent host puts the id of the session whose command this is, and
+# the host's name as `reflect`'s readers spell it. Claude Code exports
+# `CLAUDE_CODE_SESSION_ID`, the name of the session's transcript file; Codex
+# `CODEX_THREAD_ID`, the thread's — a subagent's commands carry the
+# subagent's own thread. `ECHOLOT_SESSION` comes first, for any other host, a
+# hook or CI to name its own; Cursor gives its commands no id yet. Without
+# one the line has no `session`, the same as a line written before there was
+# such a field, and `reflect` matches it by time as it always has (#543).
+_SESSION_ENV: tuple[tuple[str, str | None], ...] = (
+    ("ECHOLOT_SESSION", None),
+    ("CLAUDE_CODE_SESSION_ID", "claude-code"),
+    ("CODEX_THREAD_ID", "codex"),
+)
+# The names alone: what a command the page runs for itself is started without,
+# so its line is no agent's (`job.agents`, #1132).
+SESSION_VARS = tuple(var for var, _ in _SESSION_ENV)
+# An id is an opaque token. Anything else in one of those variables — a path,
+# a sentence, a value with a slash or a space in it — is not written: this
+# file must never carry a home directory or whatever else a host happened to
+# put there. `reflect --from-log` names a report file after the id, so it is
+# also a name every filesystem takes.
+# The reader of the log holds a `session` to the same token (`files.RUN`).
+_SESSION_ID = files.SESSION_ID
+
+
+def session(env: Any = None) -> tuple[str | None, str | None]:
+    """`(id, host)` of the agent session running this command; `(None,
+    None)` when the environment names none that reads as an id."""
+    env = os.environ if env is None else env
+    for var, host in _SESSION_ENV:
+        value = str(env.get(var) or "").strip()
+        if _SESSION_ID.fullmatch(value):
+            return value, host
+    return None, None
+
+
 def record(args: Any, argv: list[str] | None, started: float,
            exit_code: int | None, error: BaseException | None = None) -> None:
-    global _reason
+    global _reason, _skipped
     if os.environ.get("ECHOLOT_NO_RECORD"):
+        _skipped = False
+        return
+    if _skipped:
+        _facts.clear()
+        _reason = None
+        _skipped = False
         return
     try:
         entry: dict[str, Any] = {
@@ -174,6 +237,14 @@ def record(args: Any, argv: list[str] | None, started: float,
             "ms": int((time.time() - started) * 1000),
             "version": _version(),
         }
+        # Which agent session asked. Three sessions working in one checkout
+        # write to one log at the same seconds, and time alone cannot tell
+        # their lines apart (#543).
+        sid, host = session()
+        if sid:
+            entry["session"] = sid
+            if host:
+                entry["agent"] = host
         try:
             stamp = _config_stamp(getattr(args, "config", None))
         except Exception:
@@ -207,20 +278,14 @@ def record(args: Any, argv: list[str] | None, started: float,
     finally:
         _facts.clear()
         _reason = None
+        _skipped = False
 
 
 def read(path: Path | None = None) -> list[dict[str, Any]]:
-    """All recorded runs, oldest first. Missing file → empty list."""
-    p = path or log_file()
-    if not p.exists():
-        return []
-    out: list[dict[str, Any]] = []
-    for line in p.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return out
+    """All recorded runs, oldest first. Missing file → empty list.
+
+    `files.read_runs`, the one reader of the log: a line that is no run is
+    skipped, and a field that holds what `record` never writes there is
+    dropped with its line kept (#555).
+    """
+    return list(files.read_runs(path or log_file()))

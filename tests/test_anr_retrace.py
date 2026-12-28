@@ -63,8 +63,10 @@ def test_every_way_a_minified_build_writes_a_frame_comes_back_by_name(build, tmp
     chain = anr.chains(report)[0]
     check("the lock's holder stands where it spun",
           chain.root is not None and chain.root.frames[:2] == HOLDER, chain)
+    mine = {"matched_map_id": lockapp.MAP_ID.removeprefix("r8-map-id-")} \
+        if build == "default" else {}
     check("two frames named back, none left without a place",
-          report.retraced == {"frames": 2, "outside": 0}, report.retraced)
+          report.retraced == {"frames": 2, "outside": 0, **mine}, report.retraced)
 
 
 def test_named_back_they_are_the_projects_and_are_placed(tmp_path):
@@ -132,6 +134,28 @@ def test_another_builds_mapping_is_called_out(tmp_path):
     text = anr.render(report)
     check("and the report warns", "> ⚠️ 2 of the 2 frames R8 wrote have no place" in text
           and "another build" in text, text)
+
+
+@pytest.mark.parametrize("build", ["lines", "default"])
+def test_one_frame_the_right_mapping_has_no_place_for_is_not_a_warning(build, tmp_path):
+    # #913: the main thread's frame in the synthetic lambda, at a line its
+    # own build's mapping wrote no range for (its `run` has lines 1 to 6).
+    main, holder = lockapp.FRAMES[build]
+    text = lockapp._RECORD.format(main=main.replace(":3)", ":7)"), holder=holder,
+                                  monitor="java.lang.Object")
+    report = retraced(tmp_path, build, text=text)
+    mine = {"matched_map_id": lockapp.MAP_ID.removeprefix("r8-map-id-")} \
+        if build == "default" else {}
+    check("one of the two counted", report.retraced == {"frames": 2, "outside": 1, **mine},
+          report.retraced)
+    check("the holder named back all the same",
+          anr.chains(report)[0].root.frames[:2] == HOLDER, anr.chains(report)[0])
+    out = anr.render(report)
+    check("said, not warned about", "1 had no place in it and keeps R8's method name." in out
+          and "> ⚠️ 1 of the 2" not in out and "check that it is this build's" not in out, out)
+    check("with why: the id, or that one frame says nothing",
+          ("so it is this build's" in out) if mine else ("says nothing about the build" in out),
+          out)
 
 
 # --- the command ------------------------------------------------------------
@@ -223,3 +247,40 @@ def test_a_build_that_kept_its_names_keeps_its_lines(tmp_path):
     check("untouched", report.main.frames[0]
           == "com.example.locks.MainActivity.onCreate(MainActivity.java:3)", report.main.frames)
     check("and nothing counted", report.retraced == {"frames": 0, "outside": 0}, report.retraced)
+
+
+# --- a file name the mapping did not give (#725) -------------------------------
+
+def _kotlin_holder(root: Path) -> Path:
+    """The checkout with `Holder` written in Kotlin: `Holder.kt`, no `Holder.java`."""
+    src = root / "app/src/main/java/com/example/locks"
+    java = (src / "Holder.java").read_text(encoding="utf-8")
+    (src / "Holder.java").unlink()
+    (src / "Holder.kt").write_text(java, encoding="utf-8")
+    return root
+
+
+def test_a_file_name_echolot_guessed_is_not_a_mismatch(tmp_path):
+    # Without `Holder`'s sourceFile line, echolot names its file the way R8's
+    # `retrace` guesses it, `Holder.java`, and the checkout has `Holder.kt`.
+    mapping = lockapp.MAPPING.replace(
+        '# {"id":"sourceFile","fileName":"Holder.java"}\n', "", 1)
+    report = retraced(tmp_path, mapping_text=mapping)
+    root = _kotlin_holder(lockapp.checkout(tmp_path / "app"))
+    placed, _ = anr.locate(report, root)
+    holder = next(f for f in placed if f.symbol.endswith("Holder.run"))
+    check("placed in Holder.kt", holder.file.endswith("/Holder.kt"), holder)
+    check("with no word about the file the frame names",
+          holder.named == "", holder)
+    text = anr.render(report, (placed, []))
+    check("the report does not say the frame names `Holder.java`",
+          "the frame names `Holder.java`" not in text, text)
+
+
+def test_a_file_name_the_mapping_gave_still_is(tmp_path):
+    report = retraced(tmp_path)
+    root = _kotlin_holder(lockapp.checkout(tmp_path / "app"))
+    placed, _ = anr.locate(report, root)
+    holder = next(f for f in placed if f.symbol.endswith("Holder.run"))
+    check("the build said `Holder.java`, and that is said",
+          holder.named == "Holder.java", holder)

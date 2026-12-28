@@ -1,7 +1,7 @@
 {
   "name": "echolot",
   "displayName": "echolot",
-  "version": "0.17.0",
+  "version": "0.24.0",
   "description": "Localise Android performance regressions from a Perfetto trace down to a place in the code. The skills drive the echolot CLI, which is installed separately: pipx install echolot.",
   "author": {
     "name": "Andrey Grishanov",
@@ -13,5 +13,6 @@
   "repository": "https://github.com/grishan0v/echolot",
   "license": "MIT",
   "keywords": ["android", "performance", "perfetto", "tracing", "profiling",
-               "android-performance", "jank", "anr", "app-startup", "jetpack-compose"]
+               "android-performance", "jank", "anr", "app-startup", "jetpack-compose"],
+  "hooks": "./hooks/claude-code.json"
 }

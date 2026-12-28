@@ -1,0 +1,31 @@
+/* Setting a project up from the start page: what a press writes, file by
+   file, and the CLI's own words under a sentence of the page's. The cards, the
+   field in a sentence, the button and the list of a run are the start page's. */
+
+/* every file a press writes, in groups by what it is for */
+.writes { display: grid; gap: var(--s3); padding-left: 0; list-style: none; counter-reset: writes; max-width: var(--col); }
+.writes > li { display: grid; gap: var(--s1); padding-top: var(--s2); border-top: 1px solid var(--line); }
+.writes > li > p { color: var(--ink2); }
+.files { display: grid; gap: 2px; list-style: none; padding-left: 0; }
+.files li { overflow-wrap: anywhere; }
+.files .sub { font-size: var(--t-xs); }
+
+/* who the app is: its mark, 8 before the sentence, on the line of its first words, which is 20 high; the sentence
+   takes what is left of the line, and a long name in it breaks inside it */
+#setup-app.found { display: flex; align-items: center; gap: var(--s2); }
+#setup-app.found > p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+/* what `echolot scan` says, under the page's own sentence */
+#setup .says { overflow-wrap: anywhere; max-width: 68ch; }
+#setup .who { font-family: var(--mono); padding: 0 var(--s1); border-radius: var(--r-s); background: var(--cell); white-space: nowrap; }
+#setup .callout .says code { background: var(--cell); }
+#setup .yaml { max-width: var(--col); }
+
+/* the other way, the agent's: under the button, behind a hairline */
+#setup .other { padding-top: var(--s4); border-top: 1px solid var(--line); max-width: var(--col); }
+
+/* the text of each answer, where there are two: the chosen one's shows, and
+   where the browser can tell which is chosen, without the line naming it */
+#setup-form:has(input[name="what"][value="launch"]:checked) .for[data-for="benchmark"],
+#setup-form:has(input[name="what"][value="benchmark"]:checked) .for[data-for="launch"] { display: none; }
+#setup-form:has(input[name="what"]:checked) .for-h { display: none; }

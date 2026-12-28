@@ -56,6 +56,13 @@ _SLASH = re.compile(r"<command-name>\s*(/[^<\s]+)\s*</command-name>")
 _SLASH_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 _TASK_ID = re.compile(r"<task-id>\s*([^<\s]+)\s*</task-id>")
 _TASK_RESULT = re.compile(r"<result>(.*?)</result>", re.S)
+# A notification that is no answer: the host saying the subagent is still at
+# work and will hand its report back later (#540).
+_NOT_REPORTED = re.compile(r"has not reported yet|will deliver its report", re.I)
+# The hand-back itself, as it reaches the main transcript.
+_AGENT_MESSAGE = re.compile(
+    r"<agent-message\s+from=[\"']?([^\"'\s>]+)[\"']?[^>]*>(.*?)(?:</agent-message>|\Z)", re.S)
+_HANDBACK_TAG = re.compile(r"^\s*\[Subagent hand-back\]\s*")
 _ANSWER_PAIR = re.compile(r'"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"')
 _SKILL_DIR = re.compile(r"Base directory for this skill:\s*(\S+)")
 _RECOMMENDED = re.compile(r"recommend|рекоменд", re.I)
@@ -133,7 +140,7 @@ def read_session(path: Path) -> Session:
     session = Session(id=path.stem, agent=AGENT_NAME)
     session.sources.append(str(path))
     pending_agents: dict[str, SubAgent] = {}       # tool_use id → placeholder
-    _parse_rows(_rows(path), session, MAIN, None, pending_agents)
+    _parse_rows(jsonl_rows(path), session, MAIN, None, pending_agents)
 
     # Subagent transcripts live beside the main file, one per agent.
     sub_dir = path.with_suffix("") / "subagents"
@@ -149,7 +156,7 @@ def read_session(path: Path) -> Session:
                     f"Agent call in the main file")
             sub.source = str(sub_path)
             session.sources.append(str(sub_path))
-            _parse_rows(_rows(sub_path), session, f"sub:{agent_id}", sub, {})
+            _parse_rows(jsonl_rows(sub_path), session, f"sub:{agent_id}", sub, {})
 
     if session.calls or session.turns:
         stamps = [c.ts for c in session.calls] + [t.ts for t in session.turns]
@@ -167,7 +174,10 @@ def read_session(path: Path) -> Session:
     return session
 
 
-def _rows(path: Path) -> Iterable[dict[str, Any]]:
+def jsonl_rows(path: Path) -> Iterable[dict[str, Any]]:
+    """Each object of a JSONL log, one per line. A blank line, a line that is
+    no JSON and a value that is no object are passed over. The Codex reader
+    reads its log through this too."""
     with path.open(encoding="utf-8", errors="ignore") as f:
         for line in f:
             line = line.strip()
@@ -194,12 +204,6 @@ def _blocks(content: Any) -> list[dict[str, Any]]:
     if isinstance(content, list):
         return [b for b in content if isinstance(b, dict)]
     return []
-
-
-def _text_of(content: Any) -> str:
-    return "\n".join(
-        str(b.get("text", "")) for b in _blocks(content) if b.get("type") == "text"
-    )
 
 
 def _clip_input(inp: Any, limit: int = 1200) -> dict[str, Any]:
@@ -253,6 +257,7 @@ class _Pass:
         self.sub = sub
         self.pending_agents = pending_agents
         self.open_calls: dict[str, Call] = {}
+        self.batches: dict[str, list[Call]] = {}
         self.open_asks: dict[str, list[dict[str, Any]]] = {}
         # One API response is written as several rows (thinking, text, each
         # tool_use) and the usage on them grows as the response streams: the
@@ -260,6 +265,9 @@ class _Pass:
         # of each counter and add them up once at the end.
         self.per_msg: dict[str, Usage] = {}
         self.last_assistant_text = ""
+        # The subagent's own `SubagentHandback` call: its message is what it
+        # returned, whatever it said in plain text before it.
+        self.handback: str | None = None
         # The older layout's inline subagent rows, kept apart: their tokens,
         # thinking and last words went into the main context's, and the
         # report quoted a subagent as what the main context concluded.
@@ -357,6 +365,12 @@ class _Pass:
         call = _call_from_use(block, ts, row_agent)
         self.session.calls.append(call)
         self.open_calls[call.id] = call
+        # A batch: each command after the first is a call of its own beside
+        # it, answered by the same result.
+        rest = _batch_rest(block, call)
+        if rest:
+            self.session.calls.extend(rest)
+            self.batches[call.id] = rest
         inp = block.get("input") or {}
         if call.tool == "AskUserQuestion":
             questions = inp.get("questions") or []
@@ -365,6 +379,10 @@ class _Pass:
             self._agent_started(call, inp, ts)
         elif call.tool == "Skill":
             self._skill(inp.get("skill"))
+        elif call.tool == "SubagentHandback" and self.sub is not None \
+                and isinstance(inp.get("message"), str) and inp["message"].strip():
+            self.handback = inp["message"]
+            self.sub.ended = ts or self.sub.ended
 
     def _agent_started(self, call: Call, inp: dict[str, Any], ts: str) -> None:
         placeholder = SubAgent(
@@ -427,12 +445,25 @@ class _Pass:
         if ts and call.ts:
             call.duration_s = round(
                 max(0.0, ts_to_epoch(ts) - ts_to_epoch(call.ts)), 1)
+        # One result for the whole batch. Its size is counted once, on the
+        # first command: shared, every command would add the batch's output
+        # to the window again.
+        for other in self.batches.pop(use_id, []):
+            other.is_error, other.output_head = call.is_error, call.output_head
+            other.duration_s = call.duration_s
         tr = row.get("toolUseResult")
         if use_id in self.open_asks:
             self.session.asks.extend(_asks_from(
                 self.open_asks.pop(use_id), call, ts, text, tr, row_agent))
         elif call.tool == "Agent":
-            _agent_result(call, text, tr, ts, self.session, self.pending_agents)
+            if call.is_error:
+                # Refused by the host — a hook, a permission screen: no
+                # subagent ran. `env_friction` lists the refusal; kept as a
+                # subagent too, it was a run of 0 s whose brief, quoted in
+                # the error, held every field of the conclusion (#541).
+                _agent_refused(call, self.session, self.pending_agents)
+            else:
+                _agent_result(call, text, tr, ts, self.session, self.pending_agents)
 
     def finish(self) -> None:
         target = self.sub.usage if self.sub else self.session.usage
@@ -441,12 +472,34 @@ class _Pass:
         if self.inline is not None:
             for u in self.inline_msg.values():
                 self.inline.usage.add(u)
-        if self.sub is not None and self.last_assistant_text:
-            self.sub.final_text = clip(self.last_assistant_text, FINAL_TEXT_LIMIT)
+        if self.sub is not None:
+            self._returned()
         elif self.sub is None and self.agent == MAIN and self.last_assistant_text:
             # The main context's own last word, kept the way a subagent's is:
             # for a session without a hunt it is the whole result.
             self.session.final_text = clip(self.last_assistant_text, FINAL_TEXT_LIMIT)
+
+
+    def _returned(self) -> None:
+        """What this subagent handed up, from the carrier that holds it.
+
+        Its own `SubagentHandback` first, then the hand-back as the main
+        transcript received it, then its last plain text. A host that runs
+        the subagent in the background says it will hand the report back;
+        where that never came, the last plain text is a progress line —
+        "Waiting for the clean build to install…" — and no answer (#540).
+        """
+        sub = self.sub
+        if sub is None:
+            return
+        if self.handback is not None:
+            sub.final_text = clip(self.handback, FINAL_TEXT_LIMIT)
+            sub.returned_via = "hand-back"
+        elif sub.returned_via in ("hand-back", "pending"):
+            return
+        elif self.last_assistant_text:
+            sub.final_text = clip(self.last_assistant_text, FINAL_TEXT_LIMIT)
+            sub.returned_via = sub.returned_via or "last text"
 
 
 def _call_from_use(block: dict[str, Any], ts: str, agent: str) -> Call:
@@ -462,15 +515,54 @@ def _call_from_use(block: dict[str, Any], ts: str, agent: str) -> Call:
         # the mv of a trace directory in one session were invisible — they
         # went through such a tool, and every shell-reading signal missed them.
         code = raw.get("command") if isinstance(raw.get("command"), str) else None
-        if code is None and str(raw.get("language") or "").lower() in ("shell", "bash", "sh"):
+        language = str(raw.get("language") or "").lower()
+        if code is None and language in ("shell", "bash", "sh", "zsh"):
             code = raw.get("code")
+        if code is None:
+            first = _batch_commands(raw)[:1]
+            code = first[0] if first else None
         if isinstance(code, str) and code.strip():
             call.command = clip(code, COMMAND_LIMIT)
+        elif isinstance(raw.get("code"), str) and raw["code"].strip():
+            # Python, JavaScript, …: not a shell line, and still what the
+            # agent ran — the signals that read code look here.
+            call.code = clip(raw["code"], COMMAND_LIMIT)
+            call.language = language or None
     if isinstance(raw, dict):
         p = raw.get("file_path") or raw.get("path") or raw.get("notebook_path")
         if p:
             call.path = str(p)
     return call
+
+
+def _batch_commands(raw: dict[str, Any]) -> list[str]:
+    """The commands of a batch tool's input: `commands: [{label, command}]`,
+    or plain strings."""
+    items = raw.get("commands")
+    if not isinstance(items, list):
+        return []
+    out = []
+    for item in items:
+        cmd = item.get("command") if isinstance(item, dict) else item
+        if isinstance(cmd, str) and cmd.strip():
+            out.append(cmd)
+    return out
+
+
+def _batch_rest(block: dict[str, Any], first: Call) -> list[Call]:
+    """The second and later commands of a batch, a call each.
+
+    Nine `echolot … --help` in one batch were missing from `help_lookups`:
+    the tool was known for a shell, and only a string `command` was read
+    out of it (#542).
+    """
+    raw = block.get("input")
+    if not isinstance(raw, dict) or first.command is None \
+            or not _SHELL_TOOL.search(first.tool) or isinstance(raw.get("command"), str):
+        return []
+    return [Call(id=f"{first.id}#{i}", ts=first.ts, tool=first.tool, input=first.input,
+                 agent=first.agent, command=clip(cmd, COMMAND_LIMIT))
+            for i, cmd in enumerate(_batch_commands(raw)[1:], start=1)]
 
 
 def _result_text(content: Any) -> str:
@@ -507,10 +599,24 @@ def _user_text(text: str, ts: str, row: dict[str, Any], session: Session,
         if tid:
             sub = _find_subagent(session, tid.group(1))
             if sub is not None:
-                if res:
-                    sub.final_text = clip(res.group(1).strip(), FINAL_TEXT_LIMIT)
-                sub.ended = ts
+                if res and _NOT_REPORTED.search(res.group(1)):
+                    if sub.returned_via != "hand-back":
+                        sub.returned_via = "pending"
+                elif sub.returned_via != "hand-back":
+                    if res:
+                        sub.final_text = clip(res.group(1).strip(), FINAL_TEXT_LIMIT)
+                        sub.returned_via = "notification"
+                    sub.ended = ts
         return
+    m = _AGENT_MESSAGE.search(text)
+    if m and _HANDBACK_TAG.match(m.group(2)):
+        sub = _find_subagent(session, m.group(1))
+        if sub is not None:
+            sub.final_text = clip(_HANDBACK_TAG.sub("", m.group(2), count=1).strip(),
+                                  FINAL_TEXT_LIMIT)
+            sub.returned_via = "hand-back"
+            sub.ended = ts
+            return
     m = _SKILL_DIR.search(text)
     if m:
         name = Path(m.group(1)).name
@@ -552,6 +658,13 @@ def _asks_from(questions: list[dict[str, Any]], call: Call, ts: str,
     return out
 
 
+def _agent_refused(call: Call, session: Session,
+                   pending_agents: dict[str, SubAgent]) -> None:
+    sub = pending_agents.pop(call.id, None)
+    if sub is not None and sub in session.subagents:
+        session.subagents.remove(sub)
+
+
 def _agent_result(call: Call, text: str, tr: Any, ts: str, session: Session,
                   pending_agents: dict[str, SubAgent]) -> None:
     sub = pending_agents.pop(call.id, None)
@@ -561,9 +674,11 @@ def _agent_result(call: Call, text: str, tr: Any, ts: str, session: Session,
         sub.id = str(tr["agentId"])
         if tr.get("status") and "async" not in str(tr["status"]):
             sub.final_text = clip(text, FINAL_TEXT_LIMIT)
+            sub.returned_via = "result"
             sub.ended = ts
     else:
         # A synchronous agent: the return value is the tool result itself and
         # the transcript, if any, is inline (isSidechain rows).
         sub.final_text = clip(text, FINAL_TEXT_LIMIT)
+        sub.returned_via = "result"
         sub.ended = ts

@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from echolot import report as report_mod  # noqa: E402
+from echolot import render as render_mod  # noqa: E402
 from tests.support import check  # noqa: E402
 
 
@@ -142,16 +143,16 @@ def test_repeats_without_platform_state_merge_to_not_recorded():
     check("and never becomes a zero", got["cpu"] is None, got)
 
 
-def test_a_spike_inside_a_row_that_is_always_there_is_smoothed_and_kept():
-    """The other half. A median does hide this one, and `spread` is why it is
-    still findable."""
+def test_a_spike_inside_a_row_that_is_always_there_is_kept():
+    """The other half. A median of each run's longest would hide this one, so
+    Max is the longest any run saw (#512), and `spread` has each run's."""
     runs = [one([row("draw", count=4, self_ms=120.0, max_ms=20.0)]),
             one([row("draw", count=4, self_ms=121.0, max_ms=890.0)]),
             one([row("draw", count=4, self_ms=119.0, max_ms=21.0)])]
     got = merged_rows(runs)["draw"]
 
-    check("the median does smooth the spike out of the column",
-          got["max_ms"] == 21.0, got)
+    check("Max is the spike, the self time stays the median",
+          got["max_ms"] == 890.0 and got["self_ms"] == 120.0, got)
     check("the runs column cannot help — the row is in every run",
           got["runs"] == "3/3", got)
     check("and the spike is still in the report, under spread",
@@ -239,7 +240,7 @@ def test_what_the_samples_named_goes_with_the_evidence_that_quotes_it():
     check("the heavier repeat's evidence", got["detail"].endswith("deflate 100%"), got)
     check("and its stacks, not the lighter one's", got["stacks"] == heavy, got)
     check("json bookkeeping is not a column",
-          "stacks" not in report_mod._table([got]).splitlines()[0], report_mod._table([got]))
+          "stacks" not in render_mod._table([got]).splitlines()[0], render_mod._table([got]))
 
 
 def test_a_repeat_whose_sampler_lost_the_process_does_not_speak_for_the_row():
@@ -247,13 +248,13 @@ def test_a_repeat_whose_sampler_lost_the_process_does_not_speak_for_the_row():
     lost = {"samples": 200, "with_stack": 0, "leaf": [], "ours": []}
     named = {"samples": 40, "with_stack": 40, "leaf": [
         {"frame": "okio.GzipSink.write", "samples": 40, "pct": 100.0}], "ours": []}
-    runs = [one([row("pool-3-thread-1", count=0, total_ms=1100.0,
+    runs = [one([row("pool-#-thread-#", count=0, total_ms=1100.0,
                      detail="99.0% · 200 samples, none with a stack", stacks=lost)]),
-            one([row("pool-3-thread-1", count=0, total_ms=900.0,
+            one([row("pool-#-thread-#", count=0, total_ms=900.0,
                      detail="98.0% · 40 stacks: GzipSink.write 100%", stacks=named)]),
-            one([row("pool-3-thread-1", count=0, total_ms=700.0,
+            one([row("pool-#-thread-#", count=0, total_ms=700.0,
                      detail="97.0% · 38 stacks: GzipSink.write 100%", stacks=named)])]
-    got = merged_rows(runs)["pool-3-thread-1"]
+    got = merged_rows(runs)["pool-#-thread-#"]
     check("the worst of the repeats with stacks gives the evidence",
           got["detail"] == "98.0% · 40 stacks: GzipSink.write 100%", got)
     check("and the stacks with it", got["stacks"] == named, got)

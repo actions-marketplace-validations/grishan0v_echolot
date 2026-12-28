@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 # Everything `doctor` prints that is a fact about the machine rather than a
 # distribution echolot depends on.
-NOT_A_DEPENDENCY = {"python", "platform", "trace_processor"}
+NOT_A_DEPENDENCY = {"python", "platform", "trace_processor", "adb"}
 
 
 def _declared() -> set[str]:
@@ -156,14 +156,13 @@ def test_importing_the_cli_pulls_in_two_distributions() -> None:
     `[project.dependencies]` says.
     """
     # rich-argparse is the decision this test exists to force, and it was made
-    # rather than avoided. `build_parser()` runs on every invocation and needs
-    # the formatter class to construct the parsers, so moving the import inside
-    # a function would relocate the cost, not remove it. What keeps it cheap is
-    # that rich-argparse imports rich lazily: `import echolot.main` loads no
-    # rich, and every command loads about 43 `rich.*` modules when it builds
-    # the parser, as pyproject.toml says; none ever loads pygments,
-    # markdown-it-py or mdurl. Measured, and the reason it is one name here
-    # rather than five.
+    # rather than avoided. What keeps it cheap is that rich-argparse imports
+    # rich lazily, when the first formatter is made, and `build_parser()`
+    # makes none (#561): it builds with argparse's own and hands Rich's to the
+    # parsers at the end. So a command loads no `rich.*` module unless it
+    # prints a help, a usage line or an error, as pyproject.toml says, and
+    # none ever loads pygments, markdown-it-py or mdurl. Measured, and the
+    # reason it is one name here rather than five.
     allowed = {"PyYAML", "rich-argparse"}
     probe = (
         "import sys\n"
@@ -184,3 +183,26 @@ def test_importing_the_cli_pulls_in_two_distributions() -> None:
         f"is deliberate, add it here; if it is only needed by one command, "
         f"import it inside that command instead"
     )
+
+
+def test_the_engine_loads_without_the_command_line() -> None:
+    """`analyze` is the engine: a trace and a config in, a report out (#530).
+
+    Importing it must not bring the command line along. When it did, every
+    caller that only wanted a report (the self-check, `ui`, the demo) loaded
+    argparse and every `cmd_*`, and the line between the engine, which
+    prints no output of its own, and the commands, which do, was not visible
+    anywhere.
+    """
+    probe = (
+        "import sys\n"
+        "import echolot.analyze\n"
+        "print(' '.join(sorted(m for m in ('argparse', 'rich_argparse', 'echolot.main')\n"
+        "                      if m in sys.modules)))\n"
+    )
+    run = subprocess.run([sys.executable, "-c", probe], cwd=ROOT,
+                         capture_output=True, text=True)
+    assert run.returncode == 0, f"importing the engine failed:\n{run.stderr}"
+    assert not run.stdout.split(), (
+        f"importing echolot.analyze now loads {run.stdout.split()}: the engine "
+        f"reaches back into the command line")

@@ -1,0 +1,637 @@
+/* The start page of `echolot ui` as a dashboard (`dash.layout`): the head (the headline, the line of its numbers
+   under it and the one primary button), then the grid. The grid is two columns, the left one wider; the figures
+   stand on the left column's four columns, at the top, level with the title of the first card on the right; the
+   cards as wide as both follow, and nothing else: All settings is a drawer. One column from 1120 px down, the figures on two from 760. */
+
+/* the link to the primary action: the first stop of Tab, out of sight until it has the focus */
+.skip { position: fixed; left: var(--s4); top: var(--s4); z-index: 20; display: inline-flex; align-items: center;
+  min-height: var(--h-l); padding: 0 var(--s4); border-radius: var(--r-m); background: var(--btn); color: var(--btnt);
+  text-decoration: none; translate: 0 calc(-100% - var(--s8)); }
+.skip:focus-visible { translate: none; }
+
+.dash { display: grid; gap: var(--s6); min-width: 0; }
+.dash > * { min-width: 0; }
+.dash-head { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--s4) var(--s6); padding: var(--s2) 0 0; }
+.dash-tt { flex: 1 1 360px; min-width: 0; }
+.dash-sub { margin-top: var(--s1); color: var(--ink2); font-size: var(--t-md); overflow-wrap: anywhere; }
+.dash-act { display: flex; gap: var(--s3); }
+.dash-act :is(a, button) { min-height: var(--h-l); }
+
+.dash-grid { display: grid; gap: var(--s5); min-width: 0; }
+.dash-cols { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr); gap: var(--s5); align-items: start; }
+.dash-col { display: flex; flex-direction: column; gap: var(--s5); min-width: 0; }
+/* with nothing on the right the cards run under both columns; the figures keep the left one */
+.dash-cols.one > .dash-col { display: contents; }
+.dash-cols.one > .dash-col > * { grid-column: 1 / -1; }
+.dash-cols.one > .dash-col > .dash-kpis { grid-column: 1; }
+.dash-card { background: var(--glass) var(--card); border: 1px solid var(--cardb); border-radius: var(--r-l); padding: var(--s4);
+  box-shadow: var(--sh-card);
+  display: grid; gap: var(--s5); min-width: 0; }
+/* on paper a card gives up its shadow, as a tile does (`base.css`) */
+@media print { .dash-card { box-shadow: none; } }
+.dash-card > * { min-width: 0; }
+/* a card's title is the card's size, not a section's */
+.dash-card .h2 { font-size: var(--t-md); line-height: 1.3; letter-spacing: 0; }
+
+/* the figures: each over its label, on four columns. A time's pill stands on its own line under the time, in every
+   language: beside it, a cell a quarter of the column wide has no room for "Within the limit" or "В пределах лимита".
+   The figures share their top line and the labels their bottom one, the cells of a row as tall as the tallest. */
+.dash-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s5); }
+.dash-kpi { display: flex; flex-direction: column-reverse; justify-content: space-between; gap: var(--s1); min-width: 0; }
+.dash-kpi dd { margin: 0; display: flex; flex-direction: column; align-items: flex-start; gap: var(--s1); font-size: var(--t-xl);
+  line-height: 1.15; font-weight: 500; white-space: nowrap; }
+.dash-kpi dt { color: var(--ink2); font-size: var(--t-xs); }
+/* beside a card, the figures stand on the line of its title: the card's border and padding above them */
+@media (min-width: 1121px) { .dash-cols:not(.one) .dash-kpis { padding-top: calc(var(--s4) + 1px); } }
+@media (max-width: 1120px) {
+  .dash-cols, .dash-cols.one { grid-template-columns: minmax(0, 1fr); }
+  /* One under the other, the checks flagged on the board follow the board: the columns open into the grid, and the
+     agent's card comes after the figures and the board, ahead of the rest of the left column (the report's card). */
+  .dash-cols:has([data-holds="for_agent"]) > .dash-col { display: contents; }
+  .dash-cols:has([data-holds="for_agent"]) > .dash-col > :is(.dash-kpis, [data-holds="board"]) { order: -2; }
+  .dash-cols:has([data-holds="for_agent"]) > .dash-col > [data-holds="for_agent"] { order: -1; }
+}
+@media (max-width: 760px) {
+  .dash-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s4); }
+}
+@media (max-width: 699px) {
+  .dash { gap: var(--s5); }
+  .dash-act, .dash-act form, .dash-act :is(a, button) { width: 100%; }
+}
+
+/* Readiness: this computer, the phone and the app. A line that passes is a tick, its name beside a check; one that
+   needs a look opens as a row ahead of them: a 16 px icon at 12 and the name over a few words at 40, and More at its
+   end, which unfolds the row's sentence under it. A red row is drawn on the red ground. Refresh is an icon button. */
+.rd-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s3); }
+.rd-again { width: var(--h-s); height: var(--h-s); }
+.rd-again svg.i { width: 16px; height: 16px; }
+.ready { display: flex; flex-wrap: wrap; gap: var(--s2); margin: 0; padding: 0; list-style: none; }
+.rd { border-radius: var(--r-m); background: var(--cell); }
+.ready > .rd { flex: 1 0 100%; }
+.ready > .rd-tick { flex: none; display: inline-flex; align-items: center; gap: var(--s1); background: none; color: var(--ink2);
+  font-size: var(--t-sm); }
+.rd-tick svg.i, .rd-face > * { width: 16px; height: 16px; }
+.rd-face { display: inline-flex; flex: none; }
+.rd-row { display: flex; align-items: center; gap: var(--s3); padding: var(--s3); border-radius: var(--r-m); }
+.rd-row > svg.i { width: 16px; height: 16px; color: var(--ink2); }
+.rd-tx { flex: 1; display: grid; min-width: 0; line-height: 1.3; }
+.rd-tx b { font-weight: 500; font-size: var(--t-sm); }
+.rd-sub { color: var(--ink2); font-size: var(--t-xs); overflow-wrap: anywhere; }
+.rd-ok { display: inline-flex; }
+.rd-go { display: inline-flex; align-items: center; gap: var(--s1); margin-left: auto; color: var(--ink);
+  font-size: var(--t-xs); text-decoration: none; white-space: nowrap; }
+.rd-go svg.i { width: 16px; height: 16px; rotate: -90deg; }
+.rd details > summary { list-style: none; cursor: pointer; }
+.rd details > summary::-webkit-details-marker { display: none; }
+.rd details > summary:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.rd details[open] .rd-go svg.i { rotate: 0deg; }
+.rd-says { margin: 0; padding: 0 var(--s3) var(--s3) calc(var(--s3) * 2 + 16px); font-size: var(--t-sm); line-height: 1.5;
+  overflow-wrap: anywhere; }
+.rd[data-tone="red"] { background: var(--red-b); }
+.rd[data-tone="red"] :is(.rd-row > svg.i, .rd-sub, .rd-go) { color: var(--red); }
+.rd > .dev-warn { margin: 0 var(--s3) var(--s3); }
+
+/* the device to record on, and the warning on an emulator. The devices are a group of 32 px rows on the cell, the one
+   recorded on on the selected surface; a device's icon stands at 12 and its name at 40, as a row's do. Inside the
+   phone's row the group takes the row's ground. */
+.dev-warn { display: block; padding: var(--s2) var(--s3); border-radius: var(--r-m); font-size: var(--t-sm);
+  color: var(--amber); background: var(--amber-b); }
+.devs { display: flex; flex-direction: column; gap: var(--s1); padding: var(--s1); border-radius: var(--r-m);
+  background: var(--cell); }
+.rd > .dev-pick .devs { padding-top: 0; background: none; }
+.dv { display: flex; align-items: center; gap: var(--s3); min-height: var(--h-s); padding: var(--s1) var(--s2);
+  border: 0; border-radius: var(--r-s); background: none; color: var(--ink2); font: inherit; font-size: var(--t-sm);
+  line-height: 1.3; text-align: left; cursor: pointer; }
+.dv:not(.dv-off) { color: var(--ink); }
+.dv:not(.dv-off):hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.dv[aria-pressed="true"] { background: var(--hi); box-shadow: none; cursor: default; }
+.dv[aria-pressed="true"]:hover { box-shadow: none; }
+/* a radio's ring at the end of a device that can be picked, filled on the one recorded on */
+.dv-pick { flex: none; width: 16px; height: 16px; margin-left: auto; border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--ink2); }
+.dv[aria-pressed="true"] .dv-pick { box-shadow: inset 0 0 0 1.5px var(--ink), inset 0 0 0 4px var(--hi), inset 0 0 0 8px var(--ink); }
+.dv[aria-pressed="true"]:not(:focus-visible) { outline: 1px solid var(--ink2); outline-offset: -1px; }
+.dv.dv-off { cursor: help; }
+.dev-i { width: 16px; height: 16px; flex: none; }
+.dv-name { min-width: 0; overflow-wrap: anywhere; }
+.dv-why { margin-left: auto; font-size: var(--t-xs); text-align: right; }
+@media (prefers-reduced-motion: no-preference) {
+  .dv, .rd details > summary { transition: background-color var(--d-fast) var(--ease), box-shadow var(--d-fast) var(--ease),
+    color var(--d-fast) var(--ease); }
+  .rd-go svg.i { transition: rotate var(--d-fast) var(--ease); }
+}
+
+/* Check: the number of launches between Fewer and More, and how long a press takes beside it. With script off the
+   two are not drawn and the field is typed in. */
+.step { display: inline-flex; align-items: center; gap: var(--s1); padding: var(--s1); border-radius: calc(var(--r-m) + var(--s1));
+  background: var(--cell); }
+.step-b { display: inline-grid; place-items: center; width: var(--h-s); height: var(--h-s); padding: 0; border: 0;
+  border-radius: var(--r-m); background: none; color: var(--ink); cursor: pointer; }
+.step-b[hidden] { display: none; }
+.step-b:hover:not(:disabled) { box-shadow: inset 0 0 0 999px var(--wash); }
+.step-b:disabled { color: var(--ink2); cursor: default; }
+.step-b:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.step-b svg.i { width: 16px; height: 16px; }
+.go-n .step input { width: 52px; height: var(--h-s); background: var(--hi); box-shadow: none; }
+@media (pointer: coarse) { .step-b { width: 44px; height: 44px; } .go-n .step input { height: 44px; } }
+
+/* the run's card: what a command printed, what a run left and the other way to measure are rows of the Readiness
+   card's kind; the first one unfolds what was printed, the second the list of what is left */
+details.rd > summary { list-style: none; cursor: pointer; }
+details.rd > summary::-webkit-details-marker { display: none; }
+details.rd > summary:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+details.rd[open] > summary .rd-go svg.i { rotate: 0deg; }
+.rd-last { font-family: var(--mono); font-size: var(--t-xs); font-weight: 400; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.rd[data-tone="red"] .rd-last { color: var(--red); }
+/* The command under what came of it, where it printed nothing: it may wrap to a second line, then it is cut */
+.rd-cmd { font-family: var(--mono); font-size: var(--t-xs); color: var(--ink2); overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.rd-p { font-size: var(--t-sm); line-height: 1.4; }
+#run-left-delete, #run-switch-go { min-height: var(--h-s); padding: 0 var(--s3); font-size: var(--t-sm); }
+.rd-row > :is(a, form) { flex: none; margin-left: auto; }
+.rd-in { padding: 0 var(--s3) var(--s3) calc(var(--s3) * 2 + 20px); font-size: var(--t-sm); }
+#run-switch .rd-row { flex-wrap: wrap; }
+#run-switch .rd-tx { flex: 1 1 18rem; }
+.rd-says .printed { max-width: none; }
+/* the line under the headline that names the launch changes over in place (`motion.say`) */
+.dash-sub { position: relative; }
+.dash-sub > span { display: inline-block; }
+
+/* the last reports, and the investigations with what each filed: rows of a tile */
+.reps, .invs { display: grid; }
+.rep { display: grid; gap: var(--s2); padding: var(--s4) 0; border-top: 1px solid var(--line); }
+.rep:first-child { border-top: 0; padding-top: 0; }
+.rep:last-child { padding-bottom: 0; }
+.rep.empty { padding-block: var(--s3); }
+.rep > .rowf { gap: var(--s2) var(--s3); }
+.rep > .rowf:last-child { padding-top: var(--s1); }
+.says { overflow-wrap: anywhere; }
+.inv { display: grid; gap: var(--s1); padding: var(--s3) 0; border-top: 1px solid var(--line); }
+.inv > p { max-width: 68ch; overflow-wrap: anywhere; }
+.inv-h { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--s3); }
+.inv-r { display: flex; flex-wrap: wrap; gap: 0 var(--s2); }
+.inv-r a { display: inline-flex; align-items: center; min-height: 32px; padding: 0 10px; margin-left: -10px; border-radius: var(--r-o);
+  color: var(--ink); font-weight: 500; text-decoration: none; }
+.inv-r a:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+@media (pointer: coarse) { .inv-r a { min-height: 44px; } }
+
+/* all settings: the shared list of a label and its value, and under a value
+   the CLI's own words behind it */
+.settings dd { display: grid; gap: var(--s1); line-height: 1.5; }
+.settings dd > * { min-width: 0; }
+/* the sound at the end of a run (`kit.sound`): a switch, and a button to hear each sound */
+.snd { display: grid; gap: var(--s2); margin-bottom: var(--s4); padding-bottom: var(--s4); border-bottom: 1px solid var(--line); font-size: var(--t-sm); }
+.snd-h { margin: 0; font-size: var(--t-sm); font-weight: 500; }
+.snd-on { display: flex; align-items: center; gap: var(--s2); cursor: pointer; }
+.snd-on input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--btn); }
+/* the three buttons stay on one line, and go under the words together where the line is short */
+.snd-hear { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.snd-bs { display: flex; flex-wrap: nowrap; gap: var(--s2); }
+.snd-p { min-height: var(--h-s); padding: 0 var(--s3) 0 var(--s2); gap: var(--s1); }
+.snd-p .i { width: 14px; height: 14px; }
+@media (pointer: coarse) { .snd-p { min-height: 44px; } }
+.settings .says { color: var(--ink2); font-size: var(--t-xs); line-height: 1.5; }
+.settings .says .out { padding: 0; background: none; font-size: inherit; }
+.settings .who { font-family: var(--mono); padding: 0 6px; border-radius: var(--r-s); background: var(--cell); white-space: nowrap; }
+.yaml { margin: 0; padding: 10px 14px; border-radius: var(--r-m); background: var(--cell); font: 400 var(--t-xs)/1.6 var(--mono);
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+.each { display: grid; font-size: var(--t-xs); line-height: 1.5; }
+.each li { display: grid; gap: 0 var(--s2); padding: 6px 0; border-top: 1px solid var(--line); }
+.each li:first-child { border-top: 0; }
+.each code { justify-self: start; }
+
+/* the button that checks the app, and the line beside it: what a press does,
+   or why it cannot run */
+.press { min-height: 52px; padding: 14px 28px; font-size: var(--t-md); }
+.go { gap: var(--s3) var(--s4); }
+.go-hint { flex: 1 1 14rem; max-width: 68ch; }
+.lnk { color: var(--ink); font-weight: 500; text-decoration: underline; text-decoration-thickness: 1px; }
+
+/* one choice of several: a card that is a radio, in a well */
+.opts { display: grid; gap: var(--s2); }
+.opt { position: relative; display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 2px var(--s3); padding: 14px var(--s4) 14px 14px;
+  border-radius: var(--r-m); background: var(--cell); cursor: pointer; }
+.opt input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.opt .rd { grid-row: 1 / 3; width: 20px; height: 20px; margin-top: 2px; display: grid; place-items: center;
+  border-radius: 50%; background: var(--cell); box-shadow: inset 0 0 0 1.5px var(--ink2); }
+.opt .rd::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--btnt); opacity: 0; }
+.opt-t { font-weight: 500; overflow-wrap: anywhere; }
+.opt-n { grid-column: 2; font-size: var(--t-sm); line-height: 1.45; overflow-wrap: anywhere; }
+.opt-d { grid-column: 2; color: var(--ink2); font-size: var(--t-sm); line-height: 1.45; overflow-wrap: anywhere; }
+.opt-m { grid-column: 2; color: var(--ink2); font-size: var(--t-xs); line-height: 1.45; overflow-wrap: anywhere; }
+/* the mark of the card to start with: an outline, so that it reads on a
+   chosen card's tint as on a well */
+.opt-start { display: inline-block; margin-left: var(--s1); padding: 1px 9px; border-radius: var(--r-o); vertical-align: 1px;
+  box-shadow: inset 0 0 0 1px var(--ink2); color: var(--ink); font-size: var(--t-xs); line-height: 1.5;
+  font-weight: 500; white-space: nowrap; }
+.opt:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.opt:has(input:checked) { background: var(--hi); outline: 1px solid var(--ink2); outline-offset: -1px; }
+/* on the picked card's --hi the lines under its name take the first colour: --ink2 on --hi is under 4.5 in the dark */
+.opt:has(input:checked) :is(.opt-d, .opt-m) { color: var(--ink); }
+.opt:has(input:checked) .rd { background: var(--btn); box-shadow: none; }
+.opt:has(input:checked) .rd::after { opacity: 1; }
+.opt:has(input:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.opt:has(input:disabled) { cursor: default; }
+.opt:has(input:disabled):hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.opt:has(input:disabled:checked):hover { box-shadow: none; }
+.opt input:disabled { cursor: default; }
+
+/* a sentence with a field in it: the time limit when setting a project up;
+   and the number of launches, its label and its field, beside the button */
+.field, .go-n { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) 10px; }
+.go-n[hidden] { display: none; }
+.go-l { font-size: var(--t-sm); font-weight: 500; }
+.field input, .go-n input { width: 76px; height: 44px; padding: 0 10px; text-align: center; border: 0; border-radius: var(--r-m); background: var(--cell);
+  font-size: var(--t-md); font-weight: 500; color: var(--ink); }
+.field input:focus-visible, .go-n input:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.field input:disabled { background: none; color: var(--ink2); box-shadow: inset 0 0 0 1px var(--ink2); }
+/* the arrows a number field draws would crowd two digits: the arrow keys still step it */
+.go-n input { -moz-appearance: textfield; appearance: textfield; }
+.go-n input::-webkit-inner-spin-button, .go-n input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.go-n input[aria-invalid="true"] { box-shadow: inset 0 0 0 2px var(--red); color: var(--red); }
+
+/* a run: a bar of how far it is, and a list that ticks itself, every row there from the start */
+.run-bar { height: 6px; max-width: var(--col); border-radius: var(--r-o); background: var(--line); overflow: hidden; }
+.run-bar i { display: block; height: 100%; border-radius: var(--r-o); background: var(--fill); transform-origin: 0 50%; }
+.run { display: grid; gap: 2px; }
+.run li { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: start; gap: 0 10px; min-height: 34px; padding: var(--s1) 0; }
+.run-t b { margin-right: 6px; }
+.run-t > span { color: var(--ink2); font-size: var(--t-sm); white-space: nowrap; }
+/* how long a step under way has run, moved on in place (`start.js`) */
+.run-for { color: var(--ink2); font-size: var(--t-sm); white-space: nowrap; }
+.run-for::before { content: "·"; margin: 0 6px 0 2px; }
+.run .wait { color: var(--ink2); }
+.run .wait b { font-weight: 400; }
+.run-i { display: grid; place-items: center; height: 26px; }
+.ring { display: block; width: 18px; height: 18px; border-radius: 50%; box-shadow: inset 0 0 0 1.5px var(--track); }
+/* While the phone works the bar moves on as each step ends, and a step that ends lands its mark (`start.js`). */
+@media (prefers-reduced-motion: no-preference) { .mo .run-bar i { transition: transform var(--d) var(--ease); } }
+
+/* how a check came out, in counts, and what a command that failed said */
+.counts { display: flex; flex-wrap: wrap; gap: var(--s2) 22px; font-size: var(--t-sm); color: var(--ink2); }
+.counts li { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; }
+.counts b { color: var(--ink); font-weight: 500; font-size: var(--t-xl); }
+.printed { margin: 0; padding: 10px 14px; border-radius: var(--r-m); background: var(--cell); font: 400 var(--t-xs)/1.6 var(--mono);
+  white-space: pre-wrap; overflow-wrap: anywhere; max-width: var(--col); }
+
+/* a recording under way: the launch and its stage, a cell for each launch,
+   the stages of the one under way, a wait for the phone in numbers */
+.lx { display: grid; gap: var(--s3); container-type: inline-size; }
+.lx-h { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s1) var(--s4); }
+.lx-fig { display: flex; align-items: baseline; gap: 7px; color: var(--ink2); font-size: var(--t-sm); }
+.lx-fig b { color: var(--ink); font-size: var(--t-2xl); line-height: 1; font-weight: 500;
+  letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.lx-now { color: var(--ink2); font-size: var(--t-sm); position: relative; }
+.lx-now > span { display: inline-block; color: var(--ink); font-weight: 500; }
+.lx-now .run-for::before { margin-left: 6px; }
+/* a round's time since the press, once its stages say where it is */
+.lx-all { color: var(--ink2); font-size: var(--t-sm); font-variant-numeric: tabular-nums; }
+.lx-for { white-space: nowrap; }
+/* once the run ended: how the launch that did not finish, or the round, ended */
+.lx-now.failed > span { color: var(--red); }
+.lx-now:is(.done, .stopped, .cut) > span { color: var(--ink); }
+/* a cell a launch, as wide as the row shares out and as tall as a button and a half: its number at the top, a tick
+   or a `!` at the bottom. Recorded is filled; under way is the selected surface with its ring, and fills from the
+   bottom as far as the launch is; to come is an outline, empty; the one that did not finish is red. Many launches
+   are small squares with no number. */
+.lx-cells { display: grid; grid-template-columns: repeat(auto-fit, minmax(44px, 1fr)); gap: var(--s2); }
+.lx-cells.lx-many { grid-template-columns: repeat(auto-fit, minmax(24px, 1fr)); gap: var(--s1); }
+.lx-cells li { position: relative; display: flex; flex-direction: column; justify-content: space-between; align-items: flex-start;
+  height: 56px; padding: var(--s2); border-radius: var(--r-m); background: none; box-shadow: inset 0 0 0 1px var(--track);
+  overflow: hidden; }
+.lx-cells.lx-many li { height: 24px; padding: 0; justify-content: center; align-items: center; }
+.lx-k { position: relative; color: var(--ink2); font-size: var(--t-xs); line-height: 1; font-variant-numeric: tabular-nums; }
+.lx-many .lx-k { display: none; }
+.lx-cells li > i { position: absolute; inset: 0; background: var(--fill); transform-origin: 50% 100%; }
+.lx-cells li > svg { position: relative; align-self: flex-end; width: 18px; height: 18px; fill: none; stroke: var(--btnt);
+  stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.lx-many li > svg { align-self: center; width: 14px; height: 14px; }
+.lx-cells li > b { position: relative; align-self: flex-end; color: var(--red); font-weight: 600; line-height: 1; }
+.lx-many li > b { align-self: center; }
+.lx-cells li.done { box-shadow: none; }
+.lx-cells li.done .lx-k { color: var(--btnt); }
+.lx-cells li.now { background: var(--hi); box-shadow: inset 0 0 0 1px var(--ink2); }
+.lx-cells li.now > i { background: color-mix(in srgb, var(--ink) 12%, var(--hi)); }
+.lx-cells li.now .lx-k { color: var(--ink); font-weight: 500; }
+.lx-cells li.failed { background: var(--red-b); box-shadow: inset 0 0 0 1px var(--red); }
+.lx-cells li.failed .lx-k { color: var(--red); }
+.lx-cells li:is(.stopped, .cut) { box-shadow: inset 0 0 0 1px var(--ink2); }
+.lx-cells li:is(.failed, .stopped, .cut) > i { display: none; }
+.lx-cells li > u.warm { position: absolute; top: 4px; right: 4px; width: 9px; height: 9px; border-radius: 50%;
+  background: var(--amber-i); box-shadow: 0 0 0 1.5px var(--ink2); }
+/* the stages: a list where the column is narrow, a line of steps where it is wide. A stage's pieces are pieces of their
+   own (`start_page._ladder`): in the list its mark, its name and its time share a line and what is said under it takes
+   the next; in the line of steps each piece has a row of its own across every stage (a subgrid), so the marks share a
+   line, every name starts on one top line, every time sits on a line of its own under its name, each centred in a
+   column as wide as the others. A name is laid out as wide as it is set under way (`data-n`, kept out of sight): a
+   stage that comes to be under way changes colour and weight, never size, and its neighbours do not move. */
+.ld-k { display: none; color: var(--ink2); font-size: var(--t-xs); margin-bottom: -8px; }
+.ladder { display: grid; gap: 2px; padding: var(--s3) 14px; border-radius: var(--r-m); background: var(--cell); }
+.ladder li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; column-gap: 10px; align-items: start;
+  min-height: 30px; padding: 3px 0; }
+.ld-i { grid-area: 1 / 1; display: grid; place-items: center; height: 24px; }
+.ld-n { grid-area: 1 / 2; display: grid; justify-items: start; font-size: var(--t-sm); line-height: 24px; min-width: 0; }
+.ld-n > span:first-child, .ld-n::after { grid-area: 1 / 1; }
+.ld-n::after { content: attr(data-n); font-weight: 500; visibility: hidden; pointer-events: none; user-select: none; }
+.ld-t { grid-area: 1 / 3; color: var(--ink2); font-size: var(--t-sm); line-height: 24px; font-variant-numeric: tabular-nums;
+  white-space: nowrap; }
+.ld-m { grid-area: 2 / 2 / auto / -1; display: block; height: 4px; margin: var(--s1) 0 2px; border-radius: var(--r-o);
+  background: var(--line); overflow: hidden; max-width: 260px; }
+.ld-m i { display: block; height: 100%; background: var(--fill); transform-origin: 0 50%; border-radius: var(--r-o); }
+.ld-s { grid-area: 3 / 2 / auto / -1; font-size: var(--t-xs); line-height: 1.45; color: var(--ink2); }
+.ld-s.slow { color: var(--ink2); }
+.ladder li.now .ld-n { font-weight: 500; color: var(--ink); }
+.ladder li.wait .ld-n { color: var(--ink2); }
+.ladder li.failed .ld-n { color: var(--red); }
+@container (min-width: 560px) {
+  .ladder { grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); grid-template-rows: 24px repeat(4, auto);
+    gap: 0; padding: var(--s4) 6px 14px; }
+  .ladder li { position: relative; grid-row: 1 / -1; grid-template-rows: subgrid; grid-template-columns: minmax(0, 1fr);
+    justify-items: center; text-align: center; min-height: 0; padding: 0 var(--s2); }
+  .ladder li::before, .ladder li::after { content: ""; position: absolute; top: 11px; left: calc(-50% + 16px); right: calc(50% + 16px);
+    height: 2px; border-radius: 2px; background: var(--track); }
+  .ladder li::after { background: var(--fill); transform-origin: 0 50%; transform: scaleX(0); }
+  .ladder li:first-child::before, .ladder li:first-child::after { display: none; }
+  .ladder li:is(.done, .now, .failed, .stopped, .cut)::after { transform: scaleX(1); }
+  .ld-i { grid-area: 1 / 1; }
+  .ld-n { grid-area: 2 / 1; justify-items: center; margin-top: var(--s2); font-size: var(--t-sm); line-height: 1.35; text-wrap: balance; }
+  .ld-t { grid-area: 3 / 1; margin-top: 3px; font-size: var(--t-xs); line-height: 1.4; }
+  .ld-m { grid-area: 4 / 1; width: 100%; max-width: 110px; }
+  .ld-s { grid-area: 5 / 1; margin-top: 2px; text-wrap: balance; }
+}
+/* on a phone, where the stages are a list: the stage under way and the next one, and how many there are */
+@media (max-width: 699px) {
+  @container (max-width: 559.98px) {
+    .ld-k { display: block; }
+    .ladder li.done, .ladder li:is(.now, .failed, .stopped, .cut) ~ li.wait ~ li.wait { display: none; }
+  }
+  .lx-fig b { font-size: var(--t-2xl); }
+}
+/* a wait for the phone: the reading against the target, and the readings so far */
+/* a wait for the phone: a row under the stages, its icon, the reading against the target over how long it has waited,
+   and Details, which unfolds the readings so far and why it waits */
+.cool { display: grid; gap: var(--s2); padding: var(--s3); border-radius: var(--r-m); background: var(--cell);
+  font-size: var(--t-sm); line-height: 1.45; }
+.cool-row { display: flex; align-items: flex-start; gap: var(--s3); }
+.cool-row > svg.i { flex: none; margin-top: 2px; color: var(--ink2); }
+.cool-tx { display: grid; gap: 2px; min-width: 0; }
+.cool-fig { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px var(--s2); }
+.cool-c { font-weight: 500; }
+.cool-c b { font-weight: 500; font-variant-numeric: tabular-nums; }
+.cool-to { color: var(--ink2); }
+.cool-to b { color: var(--ink); font-weight: 500; }
+.cool-t { color: var(--ink2); font-size: var(--t-xs); }
+.cool-src { color: var(--ink2); font-size: var(--t-xs); }
+.cool-more > summary { list-style: none; display: inline-flex; align-items: center; gap: var(--s1); min-height: var(--h-s);
+  margin-left: calc(20px + var(--s3)); padding: 0 var(--s2); margin-block: -4px; border-radius: var(--r-m); color: var(--ink);
+  font-size: var(--t-xs); cursor: pointer; }
+.cool-more > summary::-webkit-details-marker { display: none; }
+.cool-more > summary:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.cool-more > summary svg.i { width: 16px; height: 16px; }
+.cool-more[open] > summary svg.i { rotate: 180deg; }
+.cool-b { display: grid; gap: var(--s2); padding: var(--s2) 0 0 calc(20px + var(--s3)); }
+.cool-g { position: relative; height: 72px; container-type: size; margin-top: 22px; border-right: 1.5px dashed var(--track); }
+.cool-g svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.cool-tl { stroke: var(--green); stroke-width: 1.5; stroke-dasharray: 4 4; vector-effect: non-scaling-stroke; }
+.cool-rl { stroke: var(--ink2); stroke-width: 1; stroke-dasharray: 1 4; vector-effect: non-scaling-stroke; }
+.cool-ln { fill: none; stroke: var(--fill); stroke-width: 2.5; stroke-linejoin: round; stroke-linecap: round; vector-effect: non-scaling-stroke; }
+.cool-tg { position: absolute; right: 6px; transform: translateY(-120%); color: var(--green); font-size: var(--t-xs); font-weight: 500; }
+.cool-rg { position: absolute; left: 4px; transform: translateY(3px); color: var(--ink2); font-size: var(--t-xs); white-space: nowrap; }
+.cool-end { position: absolute; right: 6px; top: -18px; color: var(--ink2); font-size: var(--t-xs); }
+.cool-dot { position: absolute; left: 0; top: 0; width: 12px; height: 12px; margin: -6px 0 0 -6px; border-radius: 50%;
+  background: var(--app); box-shadow: inset 0 0 0 2px var(--fill); }
+.cool-dot::before { content: ""; position: absolute; inset: 3px; border-radius: 50%; background: var(--fill); }
+.cool-ax { display: flex; justify-content: space-between; color: var(--ink2); font-size: var(--t-xs); margin-top: -2px; }
+.cool-w { font-weight: 500; font-variant-numeric: tabular-nums; }
+.cool-flat { margin-left: calc(20px + var(--s3)); padding-left: 10px; box-shadow: inset 2px 0 0 var(--amber-i); font-size: var(--t-xs); }
+.cool-rest, .cool-why { color: var(--ink2); font-size: var(--t-xs); }
+/* While the phone works, the launch under way and the stage under way breathe; a fill moves on as far as the run got,
+   gliding at an even pace within a step and settling when a step ends; a reading's dot glides to the next (`start.js`). */
+@media (prefers-reduced-motion: no-preference) {
+  .mo .lx-cells li > i, .mo .ld-m i, .mo .ladder li::after, .mo .cool-dot { transition: transform var(--d) var(--ease); }
+  .mo .ld-n { transition: color var(--d) var(--ease); }
+  .mo .lx-cells li > i.steady, .mo .ld-m i.steady { transition: transform 1000ms linear; }
+  .mo .beating .lx-cells li.now > i { animation: m-breath 1600ms ease-in-out infinite alternate; }
+  .mo .beating .cool-dot::before { animation: m-breath 1600ms ease-in-out infinite alternate; }
+}
+
+/* Scenarios, where the config names several: a row for the last report of each, its name over its id, the pill, a
+   bar of the time to the limit with the time, how long ago it was recorded, and Report. The numbers stand right.
+   From 760 px down a row is three lines: the name and the pill, the bar, then when and Report. */
+.sc-top { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s3); }
+.sc-head { display: grid; gap: 2px; min-height: var(--h-s); }
+.sc-sub { margin: 0; color: var(--ink2); font-size: var(--t-xs); }
+.sc { width: 100%; border-collapse: collapse; font-size: var(--t-sm); }
+.sc th[scope="col"] { padding: 0 var(--s2) var(--s2); color: var(--ink2); font-size: var(--t-xs); font-weight: 400; text-align: left; }
+.sc tbody :is(th, td) { padding: var(--s3) var(--s2); border-top: 1px solid var(--line); vertical-align: middle; text-align: left; }
+.sc tr > :first-child { padding-left: 0; }
+.sc tr > :last-child { padding-right: 0; }
+.sc-n { font-weight: 400; }
+.sc-nm, .sc-id { display: block; overflow-wrap: anywhere; }
+.sc-id { color: var(--ink2); font-size: var(--t-xs); }
+.sc-to { width: 34%; }
+.sc-p { display: flex; align-items: center; gap: var(--s2); }
+.sc-bar { flex: 1; height: 6px; border-radius: var(--r-o); background: var(--track); overflow: hidden; }
+.sc-bar i { display: block; height: 100%; border-radius: var(--r-o); background: var(--fill); }
+.sc-bar.over i { background: var(--red); }
+.sc-v { min-width: 48px; margin-left: auto; color: var(--ink2); text-align: right; white-space: nowrap; }
+/* how many times the limit a time over it is: red, as its bar is */
+.sc-x { color: var(--red); }
+/* on a screen wide enough for the table's columns the bar is at most 200 px, its time beside it */
+@media (min-width: 761px) { .sc-bar { max-width: 200px; } .sc-v { margin-left: 0; text-align: left; } }
+.sc-st, .sc-at { white-space: nowrap; }
+.sc-at { color: var(--ink2); font-size: var(--t-xs); }
+.sc .sc-go-c { text-align: right; white-space: nowrap; }
+/* Where a scenario's report is from before the config named several: under its row, with no rule between. */
+.sc tbody tr.sc-old > td { padding-top: 0; border-top: 0; }
+.sc-old p { margin: 0; }
+.sc-go, .bd-go { display: inline-flex; align-items: center; gap: var(--s1); min-height: var(--h-s); color: var(--ink2);
+  text-decoration: none; white-space: nowrap; }
+.sc-go:hover, .bd-go:hover { color: var(--ink); }
+.sc-go svg.i, .bd-go svg.i { width: 16px; height: 16px; rotate: -90deg; }
+@media (max-width: 760px) {
+  .sc thead { display: none; }
+  .sc tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s2);
+    padding: var(--s3) 0; border-top: 1px solid var(--line); }
+  .sc tbody :is(th, td) { padding: 0; border: 0; }
+  .sc tbody td.sc-to { grid-column: 1 / -1; width: auto; }
+  .sc tbody td.sc-to:empty { display: none; }
+  /* With no column head over it, a dash says nothing: the pill says there is no limit. */
+  .sc tbody td.sc-to:has(.sc-none) { display: none; }
+  .sc tr.sc-old { display: block; padding-top: 0; border-top: 0; }
+}
+
+/* Launches, beside the checks of a report: the fastest, the median and the slowest in cells, the median larger; then
+   how the main thread spent the window, a thin bar of its states' shares and their key, one neutral scale from the
+   strongest ink to the track in the order the report names them (blue is a run under way, so no state wears it). */
+.ln-head { display: grid; gap: 2px; min-height: var(--h-s); }
+.ln-sub { margin: 0; color: var(--ink2); font-size: var(--t-xs); }
+.ln-cells { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: var(--s2); margin: 0; padding: 0; list-style: none; }
+.ln-c { min-height: 64px; border-radius: var(--r-m); background: var(--cell); padding: var(--s3); display: flex; flex-direction: column;
+  justify-content: space-between; color: var(--ink2); font-size: var(--t-xs); }
+.ln-c b { color: var(--ink); font-size: var(--t-sm); font-weight: 500; }
+.ln-c.ln-md b { font-size: var(--t-xl); font-weight: 400; line-height: 1.15; }
+.ln-l { margin: 0; color: var(--ink2); font-size: var(--t-xs); }
+.ln-bar { display: flex; gap: 2px; height: 6px; border-radius: var(--r-o); overflow: hidden; }
+.ln-bar i { display: block; min-width: 2px; height: 100%; }
+.ln-key { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); margin: 0; padding: 0; list-style: none; color: var(--ink2);
+  font-size: var(--t-xs); }
+.ln-key li { display: inline-flex; align-items: center; gap: var(--s2); }
+.ln-key b { color: var(--ink); font-weight: 500; }
+.ln-sw { width: 8px; height: 8px; border-radius: var(--r-o); flex: none; }
+.ln-on { background: var(--st-on); }
+.ln-sleep { background: var(--st-sleep); }
+.ln-wait { background: var(--st-wait); }
+.ln-kernel { background: var(--st-kernel); }
+/* Beside Launches the two columns end level where they nearly do: where their own ends are at most 64 px apart,
+   `base.js` sets `level` and the last card of each grows to the taller column's end. Further apart, and with script
+   off, each card keeps its own height and the shorter column ends where its cards do: a card stretched by hundreds of
+   pixels is mostly empty. What a card holds keeps its own height, at the card's top: the Launches card's cells do not
+   grow with the card, each figure stays under its label. */
+.dash-cols.level:has([data-card="launches"]) { align-items: stretch; }
+.dash-cols.level:has([data-card="launches"]) > .dash-col > .dash-card:last-child { flex-grow: 1; align-content: start; }
+@media (max-width: 760px) { .ln-c { min-height: 52px; padding: var(--s2); } }
+
+/* Before and after: the two medians as bars on one axis, which ends at the limit where both are within it, and past
+   it at a round top where one is over, the limit's line across both bars; after in the move's colour. Under them the
+   move, how sure the comparison is of it and what differed between the two recordings, a pill each; the way to the
+   comparison at the foot. 8 between label, bar and figure; 12 between the bars, the axis and the pills. */
+.ba-bars { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--s3) var(--s3); align-items: center; }
+.ba-l { color: var(--ink2); font-size: var(--t-xs); }
+.ba-bar { position: relative; height: 6px; border-radius: var(--r-o); background: var(--track); }
+.ba-bar > i:first-child { display: block; height: 100%; border-radius: var(--r-o); background: var(--fill); }
+.ba-bar.ba-red > i:first-child { background: var(--red); }
+.ba-bar.ba-green > i:first-child { background: var(--green); }
+.ba-lim { position: absolute; top: -4px; bottom: -4px; width: 2px; margin-left: -1px; background: var(--ink); }
+.ba-v { min-width: 56px; text-align: right; font-weight: 500; white-space: nowrap; }
+.ba-v.ba-red { color: var(--red); }
+.ba-v.ba-green { color: var(--green); }
+.ba-ax { position: relative; display: flex; justify-content: space-between; color: var(--ink2); font-size: var(--t-xs);
+  margin-top: calc(var(--s2) * -1); min-height: 16px; }
+.ba-at { position: absolute; top: 0; translate: -50% 0; white-space: nowrap; }
+/* On a phone the scale is too short for the limit's label between its ends:
+   it stands on a line of its own under them. */
+@media (max-width: 760px) {
+  .ba-ax:has(.ba-at) { padding-bottom: calc(var(--t-xs) * 1.5); }
+  .ba-at { top: auto; bottom: 0; }
+}
+.ba-notes { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.ba-d { color: var(--ink2); font-size: var(--t-xs); }
+
+/* Checks: the report's checks on a board by level. Needs attention and Worth a look are open lanes side by side, a
+   head on --cell and the first tickets under it, the rest behind "N more"; Fine and Not checked are a row each,
+   folded, its head naming the checks, which opens in place. 8 between heads, tickets and lanes; 12 between lanes
+   side by side. A ticket's title opens it in the drawer and its press covers the ticket; the flag beside the title
+   hands the check to the agent. One lane alone lays its tickets out across the card. One column from 760 px down. */
+.bd-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--s3); }
+.bd-head > a { flex: none; min-height: var(--h-s); }
+.lanes { display: flex; flex-direction: column; gap: var(--s2); }
+/* What the report says of its window, above the lanes; the way to the report at the foot, at its right, with where
+   an old report is and, where the head says no time, the verdict's sentence: the board stands in place of the report's
+   card. The foot's link goes under its line where the two do not fit. */
+.bd-warn { display: flex; flex-direction: column; gap: var(--s2); }
+.bd-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--s2) var(--s3); }
+.bd-made { flex: 1 1 18rem; display: flex; flex-direction: column; gap: var(--s1); }
+.bd-made > p { margin: 0; }
+.bd { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: var(--s3); align-items: start; }
+.lane { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+.lh { display: flex; align-items: center; gap: var(--s2); min-height: var(--h-l); padding: 0 var(--s3);
+  border-radius: var(--r-m); background: var(--cell); }
+.lh-c { color: var(--ink2); font-size: var(--t-xs); }
+.dt { display: inline-block; width: 8px; height: 8px; border-radius: var(--r-o); flex: none; background: var(--grey); }
+.dt-red { background: var(--red); }
+.dt-yellow { background: var(--amber-i); }
+.dt-green { background: var(--green); }
+.tks { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: var(--s2); margin: 0;
+  padding: 0; list-style: none; }
+.bd:not(.alone) .tks { grid-template-columns: minmax(0, 1fr); }
+.tk { position: relative; padding: var(--s3); border-radius: var(--r-m); background: var(--cell); min-width: 0; }
+.tk:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.tk-t { display: flex; align-items: flex-start; gap: var(--s2); }
+.tk-t > a { flex: 1; min-width: 0; color: var(--ink); font-size: var(--t-sm); overflow-wrap: anywhere; }
+.tk-t > a::after { content: ""; position: absolute; inset: 0; border-radius: var(--r-m); }
+.tk-t > a:focus-visible { outline: none; }
+.tk:has(.tk-t > a:focus-visible) { outline: 2px solid var(--ink); outline-offset: 2px; }
+.tk-d { margin: var(--s1) 0 0; color: var(--ink2); font-size: var(--t-xs); overflow-wrap: anywhere; }
+.tk-d code { padding: 0; background: none; }
+.tk-f { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s2); margin: var(--s2) 0 0;
+  color: var(--ink2); font-size: var(--t-xs); }
+.tk-f b { color: var(--ink); font-weight: 500; }
+/* the flag: off on --track, flagged on the primary's ground; the box is the label's whole face */
+.fl { position: relative; z-index: 1; display: grid; place-items: center; width: 24px; height: 24px; flex: none;
+  border-radius: var(--r-s); background: var(--track); color: var(--ink2); cursor: pointer; }
+.fl:has(:checked) { background: var(--btn); color: var(--btnt); }
+.fl:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.fl svg.i { width: 14px; height: 14px; }
+.fl-i { appearance: none; position: absolute; inset: 0; margin: 0; border-radius: inherit; cursor: pointer; }
+.fl-i:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.tk-more > summary, .lane.row > summary { list-style: none; cursor: pointer; }
+.tk-more > summary::-webkit-details-marker, .lane.row > summary::-webkit-details-marker { display: none; }
+.tk-more > summary { width: fit-content; padding: 0 var(--s3); color: var(--ink2); font-size: var(--t-xs);
+  border-radius: var(--r-s); }
+.tk-more > summary:hover { color: var(--ink); }
+.tk-more[open] > summary { margin-bottom: var(--s2); }
+.lane.row > summary:hover { box-shadow: inset 0 0 0 999px var(--wash); }
+.lane.row > .tks { margin-top: var(--s2); }
+.lh-s { flex: 1; min-width: 0; color: var(--ink2); font-size: var(--t-xs); white-space: nowrap; overflow: hidden;
+  text-overflow: ellipsis; }
+.lh svg.i { width: 16px; height: 16px; color: var(--ink2); }
+.lane.row[open] > summary svg.i { rotate: 180deg; }
+@media (max-width: 760px) {
+  .bd { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* For the agent: a row for each check flagged on the board, the flag at 12 and the title over where and how much. */
+.fa-list { display: flex; flex-direction: column; gap: var(--s2); margin: 0; padding: 0; list-style: none; }
+.fa-r { display: flex; align-items: center; gap: var(--s3); padding: var(--s3); border-radius: var(--r-m);
+  background: var(--cell); }
+.fa-r[hidden] { display: none; }
+.fa-r > svg.i { width: 16px; height: 16px; color: var(--ink2); }
+.fa-r .tx { display: grid; flex: 1; min-width: 0; }
+.fa-r .tx span { color: var(--ink2); font-size: var(--t-xs); overflow-wrap: anywhere; }
+.fa-none { margin: 0; color: var(--ink2); font-size: var(--t-sm); }
+.fa-none[hidden] { display: none; }
+
+/* Investigation: the question, three figures from the left, and the rounds as steps, each on its cell;
+   the round an agent works on now has a pulse, which stands still where the reader asked for less motion. */
+.inv-q { font-weight: 500; }
+/* The report the investigation is set against: said apart, above its rounds. */
+.inv-before { color: var(--ink2); font-size: var(--t-sm); }
+.inv-fs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s2); }
+.inv-f { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s1); min-width: 0; }
+.inv-f b { font-size: var(--t-xl); font-weight: 400; line-height: 1.15; }
+.inv-f span { color: var(--ink2); font-size: var(--t-xs); }
+.inv-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); }
+.inv-s { display: flex; align-items: center; gap: var(--s3); padding: var(--s3); border-radius: var(--r-m); background: var(--cell); }
+.inv-x { flex: 1; min-width: 0; }
+.inv-x span { display: block; color: var(--ink2); font-size: var(--t-xs); }
+.inv-s .ico { flex: none; color: var(--ink2); }
+.inv-x .inv-doing { color: var(--blue); }
+.inv-pulse { flex: none; width: 8px; height: 8px; border-radius: var(--r-o); background: var(--blue); }
+.st .inv-pulse { width: 6px; height: 6px; margin: 0 2px; }
+@media (prefers-reduced-motion: no-preference) {
+  .mo .inv-pulse { animation: inv-pulse 1.2s ease-in-out infinite; }
+  @keyframes inv-pulse { 50% { opacity: .25; } }
+}
+/* Causes: a row for each, on its cell. Its title opens the cause on the answer's page; the measured cost and
+   the agent's estimate stand on the row's first line, the places in code in mono under it. */
+.cz-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--s2); }
+.cz-r { display: grid; gap: var(--s1); padding: var(--s3); border-radius: var(--r-m); background: var(--cell); }
+.cz-top { display: flex; align-items: baseline; justify-content: space-between; gap: var(--s3); flex-wrap: wrap; }
+.cz-t { min-width: 0; font-weight: 500; }
+.cz-t a { color: inherit; text-decoration: none; }
+.cz-t a:hover { text-decoration: underline; }
+/* The title's last word and its arrow keep to one line; the no-break space between them is the arrow's gap. */
+.cz-end { white-space: nowrap; }
+.cz-t svg.i { width: 16px; height: 16px; rotate: -90deg; vertical-align: -3px; color: var(--ink2); }
+.cz-fig { display: flex; align-items: baseline; gap: var(--s2); white-space: nowrap; }
+.cz-cost { font-weight: 500; }
+.cz-fig .cz-est { color: var(--ink2); background: var(--card); }
+.cz-where { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s2); }
+.cz-at { font-family: var(--mono); font-size: var(--t-xs); color: var(--ink2); overflow-wrap: anywhere; }
+/* A cause's fix, on one line cut where the row ends, and how sure the agent is, after a dot. */
+.cz-do { display: flex; align-items: baseline; gap: var(--s2); min-width: 0; color: var(--ink2); font-size: var(--t-sm); }
+.cz-fix { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-sure { flex: none; }
+.cz-fix + .cz-sure::before { content: "·" / ""; margin-right: var(--s2); }

@@ -15,13 +15,22 @@ is cheaper than discovering it on the loop's third round.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import json
 import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Iterator
 
 SOURCE_EXT = (".kt", ".java")
+# C and C++ under an app's `src/main/cpp`, inside the very paths `scan` writes
+# into `instrumentation.allowed`. `ATrace_beginSection("…")`, `ATRACE_NAME`
+# or a project's own wrapper put a name in the trace the way
+# `android.os.Trace.beginSection` does, and a hunt in an app whose work sits
+# behind a JNI call puts its last marker there (#1009).
+NATIVE_EXT = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx")
 
 # Directories a source walk has no business entering. The union of what the
 # three walkers used to carry separately, plus the ones none of them named:
@@ -35,7 +44,8 @@ SKIP_DIRS = {
 }
 
 
-def source_files(root: Path, *, under_src: bool = False) -> list[Path]:
+def source_files(root: Path, *, under_src: bool = False,
+                 native: bool = False) -> list[Path]:
     """Every Kotlin and Java source under the root, in a stable order.
 
     One walker for `domains`, `mark` and `anr`. All three wrote the same
@@ -49,11 +59,31 @@ def source_files(root: Path, *, under_src: bool = False) -> list[Path]:
     `under_src` is `mark`'s extra rule: it only proposes markers for files
     under a `src/` directory.
 
+    `native` adds the C and C++ sources, for what looks for temporary
+    markers: one in a `.cpp` file is compiled into the library and in the
+    trace like any other, and a walk of Kotlin and Java alone called the
+    tree clean over it (#1009). The map and the frame lookups keep to
+    Kotlin and Java, the languages their patterns are written for.
+
     Sorted at the end rather than per directory, so the order is exactly what
     the global `sorted(rglob(...))` produced — `domains` names the first site
     of each slice name in its map, and that must not move.
     """
-    return _walk(root, lambda n: n.endswith(SOURCE_EXT), under_src=under_src)
+    ext = SOURCE_EXT + NATIVE_EXT if native else SOURCE_EXT
+    return _walk(root, lambda n: n.endswith(ext), under_src=under_src)
+
+
+def source_index(root: Path) -> dict[str, list[Path]]:
+    """Every Kotlin and Java source under the root, by file name.
+
+    `anr` and `place` both look a frame's file up by name in it. It lives
+    here, beside the walk, so neither imports the other and the import graph
+    stays a tree: `domains` imports nothing of ours.
+    """
+    found: dict[str, list[Path]] = {}
+    for path in source_files(root):
+        found.setdefault(path.name, []).append(path)
+    return found
 
 
 def files_named(root: Path, name: str) -> list[Path]:
@@ -65,8 +95,9 @@ def files_named(root: Path, name: str) -> list[Path]:
     return _walk(root, lambda n: n == name)
 
 
-def files_ending(root: Path, suffix: str) -> list[Path]:
-    """Every file whose name ends with this, from the same pruned walk."""
+def files_ending(root: Path, suffix: str | tuple[str, ...]) -> list[Path]:
+    """Every file whose name ends with this, or with any of these, from the
+    same pruned walk."""
     return _walk(root, lambda n: n.endswith(suffix))
 
 
@@ -93,15 +124,97 @@ def _is_worktree(path: Path) -> bool:
     return "/worktrees/" in head.replace("\\", "/")
 
 
-def _walk(root: Path, wanted, *, under_src: bool = False) -> list[Path]:
-    found: list[Path] = []
+_SUBMODULE_PATH = re.compile(r"^\s*path\s*=\s*(.+?)\s*$", re.M)
+
+
+def submodules(root: Path) -> list[Path]:
+    """The git submodules checked out under the root, from `.gitmodules`.
+
+    Read from the repository the root is in: the root itself, or the folder
+    above it that holds `.git` — `--root android` in a repository whose
+    submodules are listed one level up. A submodule the root sits inside is
+    not one of them: asked to read that tree, the walk reads it.
+
+    The walk itself goes into them (see `_is_worktree`): their code is built
+    with the project's, and a slice name or a frame can be in it. What does
+    not belong there is advice to edit: a submodule is another repository,
+    checked out here at a commit the project pins.
+    """
+    root = root.resolve()
+    for top in (root, *root.parents):
+        listed = top / ".gitmodules"
+        if listed.is_file():
+            try:
+                text = listed.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return []
+            found = {(top / m.group(1).strip("\"'")).resolve()
+                     for m in _SUBMODULE_PATH.finditer(text)}
+            return sorted(p for p in found if root in p.parents)
+        if (top / ".git").exists():
+            return []
+    return []
+
+
+# What one reading of a repository keeps of it while it lasts (`once`): the
+# pruned walk of each root, and whatever else a caller files under a key of
+# its own. None outside of one, where every walk reads the disk again.
+_ONCE: contextvars.ContextVar[dict[Any, Any] | None] = contextvars.ContextVar("once", default=None)
+
+
+@contextlib.contextmanager
+def once() -> Iterator[None]:
+    """One reading of a repository: inside it the tree is walked once for
+    each root, and the walks that follow take the folders and names from
+    that one.
+
+    `scan.describe` looks for several kinds of file and reads the same
+    build code for many modules: it does all of that inside one reading
+    (#1339). A file that comes or goes while the reading lasts is not seen
+    by it, as it is not by a walk that has already passed its folder. A
+    reading inside another is the outer one's.
+    """
+    if _ONCE.get() is not None:
+        yield
+        return
+    token = _ONCE.set({})
+    try:
+        yield
+    finally:
+        _ONCE.reset(token)
+
+
+def kept(key: Any, make):
+    """`make()`, or what it gave for this key earlier in the same reading
+    (`once`); made anew outside of one."""
+    memo = _ONCE.get()
+    if memo is None:
+        return make()
+    if key not in memo:
+        memo[key] = make()
+    return memo[key]
+
+
+def _listing(root: Path) -> list[tuple[Path, bool, list[str]]]:
+    """Each folder of the pruned walk, whether it is under a `src` folder
+    of the root, and the names of its files, in the walk's order."""
+    out: list[tuple[Path, bool, list[str]]] = []
+    top = os.fspath(root)
     for base, dirs, names in os.walk(root):
         here = Path(base)
         dirs[:] = [d for d in dirs
                    if d not in SKIP_DIRS and not _is_worktree(here / d)]
         # Relative to the root: a checkout inside a directory named `src`
-        # counted that one.
-        if under_src and "src" not in here.relative_to(root).parts:
+        # counted that one. `base` is the root's path and the folders under
+        # it, as `os.walk` joins them.
+        out.append((here, "src" in base[len(top):].split(os.sep), names))
+    return out
+
+
+def _walk(root: Path, wanted, *, under_src: bool = False) -> list[Path]:
+    found: list[Path] = []
+    for here, in_src, names in kept(("walk", root), lambda: _listing(root)):
+        if under_src and not in_src:
             continue
         found += [here / n for n in names if wanted(n)]
     return sorted(found)
@@ -204,17 +317,35 @@ _TRACING_CALLEE = re.compile(
 _NOT_A_NAME = re.compile(
     r'metric|attribute|counter|(?:^|\.)(?:put|set|get)\w*$', re.IGNORECASE)
 
-# Where a call cannot be the app's: tests read markers or fake them, and a
-# map that points a finding at `src/test` sends the reader to a file the
-# device never ran. The lines are still counted as source — they are — and
-# the calls in them are not sites.
-_TEST_SETS = {"test", "androidTest", "testFixtures"}
+def in_test_set(path: Path, root: Path) -> bool:
+    """Whether the file sits in a test source set: code the app never runs.
 
+    Tests read markers or fake them, and a map that points a finding at
+    `src/test` sends the reader to a file the device never ran; `mark`
+    proposed `Room.databaseBuilder` from an `androidTest` file and then told
+    the agent to mark a line it may not touch (#814).
 
-def _test_source(path: Path) -> bool:
-    parts = path.parts
-    return any(parts[i] == "src" and parts[i + 1] in _TEST_SETS
+    A test set is `test` and `androidTest` with their per-variant forms
+    (`testDebug`, `androidTestFreeRelease`), `testFixtures`, and Kotlin
+    Multiplatform's `commonTest`, `androidUnitTest`, `androidInstrumentedTest`.
+    AGP refuses a flavor or build type whose name starts with `test` or
+    `androidTest`, so no app source set is taken by the prefix. Only
+    `{"test", "androidTest", "testFixtures"}` were known, and `testDebug`
+    was read as the app's.
+
+    Relative to the root: a checkout inside a directory named `src/test`
+    made every file of it a test.
+    """
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        parts = path.parts
+    return any(parts[i] == "src" and _test_set(parts[i + 1])
                for i in range(len(parts) - 1))
+
+
+def _test_set(name: str) -> bool:
+    return name.startswith(("test", "androidTest")) or name.endswith("Test")
 
 
 # A call that closes a section names the one a begin already named:
@@ -344,16 +475,20 @@ def constants(texts: dict[Path, str]) -> dict[str, str | None]:
     """
     out: dict[str, str | None] = {}
     for path, text in texts.items():
-        kotlin = _kotlin(path)
-        for pattern in (_CONST, _JAVA_CONST):
-            for m in pattern.finditer(text):
-                name, raw = m.group(1), m.group(2)
-                value = None if kotlin and _templated(raw) else _unescape(raw)
-                if name in out and out[name] != value:
-                    out[name] = None
-                elif name not in out:
-                    out[name] = value
+        for _, name, value in declared_constants(path, text):
+            if name in out and out[name] != value:
+                out[name] = None
+            elif name not in out:
+                out[name] = value
     return out
+
+
+def declared_constants(path: Path, text: str) -> list[tuple[int, str, str | None]]:
+    """Each string constant a file declares: (where, name, the string it
+    holds), None for a Kotlin template."""
+    kotlin = _kotlin(path)
+    return [(m.start(), m.group(1), None if kotlin and _templated(m.group(2)) else _unescape(m.group(2)))
+            for pattern in (_CONST, _JAVA_CONST) for m in pattern.finditer(text)]
 
 
 def scan(root: Path) -> tuple[list[Site], dict[str, ModuleStat]]:
@@ -378,11 +513,18 @@ def scan(root: Path) -> tuple[list[Site], dict[str, ModuleStat]]:
         stat.files += 1
         stat.lines += len(lines)
 
-        if _test_source(path):
+        # A test's lines are source and counted; the calls in them are not
+        # sites.
+        if in_test_set(path, root):
             continue
         bare_ok = bool(_BARE_IMPORT.search(text))
         kotlin = _kotlin(path)
         for index, line in enumerate(lines):
+            # Every pattern below is a call, and a line with no parenthesis
+            # holds none: most lines, read past here without five regexes
+            # each (#559).
+            if "(" not in line:
+                continue
             literals = [m.group(1) for m in _QUALIFIED.finditer(line)]
             if bare_ok:
                 literals += [m.group(1) for m in _BARE.finditer(line)
@@ -411,9 +553,6 @@ def scan(root: Path) -> tuple[list[Site], dict[str, ModuleStat]]:
     return sites, stats
 
 
-_GLOB_SPECIAL = re.compile(r"([\[*?])")
-
-
 def _quoted(value: str) -> str:
     """A double-quoted YAML scalar: JSON's escapes are YAML's."""
     return json.dumps(value, ensure_ascii=False)
@@ -422,6 +561,7 @@ def _quoted(value: str) -> str:
 def render(sites: list[Site], stats: dict[str, ModuleStat],
            root: Path, limit: int = 12) -> list[str]:
     """A ready-to-paste domains section plus a coverage report."""
+    from .names import escaped  # here: names imports tp, which a map of the code does not need
     out: list[str] = []
     total_lines = sum(s.lines for s in stats.values())
     total_sites = sum(s.sites for s in stats.values())
@@ -474,9 +614,10 @@ def render(sites: list[Site], stats: dict[str, ModuleStat],
             hint += f", via {first.via}"
         # Quoted by a writer that knows YAML: Kotlin's `\$` copied into a
         # double-quoted scalar broke the whole echolot.yml. And `analyze`
-        # reads the entry as a GLOB, so a `[`, `*` or `?` is escaped to match
-        # itself.
-        glob = _GLOB_SPECIAL.sub(r"[\1]", name)
+        # reads the entry as the name and as a GLOB, so a `[`, `*` or `?` is
+        # escaped: the name as written would match itself, and with the GLOB
+        # some other name as well (#1012).
+        glob = escaped(name)
         out.append(f"  - slice: {_quoted(glob)}")
         if glob != name:
             out.append("    # a GLOB: [, * and ? are escaped to match themselves")

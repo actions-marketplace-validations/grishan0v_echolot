@@ -6,15 +6,15 @@ the echolot the action installed, and it ships with the action, never with the
 wheel. Each subcommand is one step of the action, and passes what the next
 step needs through $GITHUB_OUTPUT:
 
-    ci.py analyze   the traces the input names, then `echolot analyze` of the
-                    scenario it names
+    ci.py analyze   the traces or the directory the input names, then
+                    `echolot analyze` of the scenario and the test it names
     ci.py baseline  the report.json the last good run on a branch kept
     ci.py compare   `echolot compare` against it, when there is one
     ci.py summary   the comparison, and the report, in the job summary
     ci.py comment   the same on the pull request, one comment kept up to date
 
 Nothing here fails a job over what `compare` found. A step fails when the input
-names no trace or `analyze` cannot run. A baseline the token cannot read, or an
+names nothing or `analyze` cannot run. A baseline the token cannot read, or an
 artifact that is no archive, is a warning; one that does not exist yet, because
 no run on the branch has kept a report, is a line in the summary. The run's own
 report is kept either way.
@@ -65,58 +65,65 @@ def warn(text: str) -> None:
 # --- the traces -------------------------------------------------------------
 
 def expand(patterns: str, root: Path) -> tuple[list[Path], list[str]]:
-    """The files the input names, each once, in the order named; and the lines
-    that named none.
+    """The files and directories the input names, each once, in the order
+    named; and the lines that named none.
 
     One path or glob a line, relative to `root`; `**` reaches into
-    subdirectories. A directory names nothing yet: `analyze` takes the traces
-    of one test, and a benchmark's output directory holds every test it has
-    ever run (#154 is the directory form, with the test picked by name).
+    subdirectories. A line that matches files names those files. A line
+    whose matches are all directories names those directories, and
+    `analyze` reads each as the one set in it: of a benchmark's output
+    directory, one test's latest sitting, and what it left out said (#1824).
+    So `outputs/connected_android_test_additional_output/*/connected/*`
+    names the device's directory, whose name changes from runner to runner.
     """
-    files: list[Path] = []
+    named: list[Path] = []
     missed: list[str] = []
     for line in (raw.strip() for raw in patterns.splitlines()):
         if not line:
             continue
         where = line if os.path.isabs(line) else str(root / line)
         if any(c in line for c in "*?["):
-            found = sorted(Path(p) for p in glob.glob(where, recursive=True)
-                           if os.path.isfile(p))
+            matched = sorted(Path(p) for p in glob.glob(where, recursive=True))
         else:
-            found = [Path(where)] if os.path.isfile(where) else []
+            matched = [Path(where)] if os.path.exists(where) else []
+        found = [p for p in matched if p.is_file()] or [p for p in matched if p.is_dir()]
         if not found:
             missed.append(line)
-        files.extend(f for f in found if f not in files)
-    return files, missed
+        named.extend(f for f in found if f not in named)
+    return named, missed
 
 
 def cmd_analyze(args: argparse.Namespace) -> int:
-    files, missed = expand(args.traces, Path(args.root))
+    named, missed = expand(args.traces, Path(args.root))
     for line in missed:
-        hint = (" — it is a directory: name the traces of one test in it, "
-                "e.g. `<dir>/**/StartupBenchmark_startup_iter*.perfetto-trace`"
-                if os.path.isdir(line if os.path.isabs(line) else Path(args.root) / line)
-                else "")
-        print(f"::error title=echolot::`{line}` names no trace{hint}")
-    if missed or not files:
+        print(f"::error title=echolot::`{line}` names no trace and no directory")
+    if missed or not named:
         if not missed:
             print("::error title=echolot::the `traces` input is empty")
         return 1
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    print(f"{len(files)} trace(s):", *(f"  {f}" for f in files), sep="\n")
+    # A directory is listed as named: `analyze` says what it read of it.
+    print(f"{len(named)} path(s):", *(f"  {f}{'/' if f.is_dir() else ''}" for f in named),
+          sep="\n")
     # An empty input is no scenario. Passed on as `--scenario ""`, it is a
     # name no config has, and every workflow that never set the input would
     # stop at `analyze`.
     scenario = ["--scenario", args.scenario] if args.scenario else []
     if scenario:
         print(f"scenario {args.scenario}")
+    # The same for the test of a benchmark's directory (#1825): `analyze`
+    # refuses `--test` with no such directory named, as it should a `test`
+    # input that has none to pick from.
+    test = ["--test", args.test] if args.test else []
+    if test:
+        print(f"test {args.test}")
     # Out before echolot's own output. A runner's stdout is a pipe, which
     # Python buffers, and the list of traces came out under the report, or
     # under the error it was the input of.
     sys.stdout.flush()
     done = subprocess.run([args.echolot, "analyze", "-c", args.config, "-o", str(out),
-                           *scenario, *map(str, files)], check=False)
+                           *scenario, *test, *map(str, named)], check=False)
     if done.returncode != 0:
         return done.returncode
     output(report=str(out / "report.json"))
@@ -283,13 +290,76 @@ def cmd_baseline(args: argparse.Namespace) -> int:
 
 # --- the comparison ---------------------------------------------------------
 
+# How many of the rows that hold `held-rows` names.
+HELD_NAMED = 5
+
+
+def outputs_of(cmp: dict[str, Any]) -> dict[str, str]:
+    """What a workflow reads of a comparison to tell a change from noise.
+
+    All of it is comparison.json's, never the text of the table. `moved`
+    counts every row past the noise floor, and on one build against itself
+    that was 48 to 73 rows; `held` counts the ones whose move also holds,
+    1 to 12 on the same pairs when Holds asked the interval to clear zero
+    (#535), 0 to 4 now that it asks for the row's floor (#506). The verdict is the plain reading's, by
+    the scenario's window, and `unlike` the ids of the warnings that reading
+    says the two sides were not recorded alike by. A comparison made without
+    `--plain` has no reading, and leaves those two empty.
+    """
+    summary = cmp["summary"]
+    held = [r for r in cmp.get("rows") or []
+            if r.get("change") in ("grew", "shrank") and r.get("holds") is True]
+    reading = cmp.get("plain") or {}
+    verdict = reading.get("verdict") or {}
+    unlike = next((n.get("warnings") or [] for n in reading.get("notes") or []
+                   if n.get("id") == "unlike"), [])
+    window = cmp.get("window") or {}
+    delta, holds = window.get("delta_ms"), window.get("holds")
+    return {
+        "moved": str(summary["moved"]),
+        "appeared": str(summary.get("appeared", 0)),
+        "vanished": str(summary.get("vanished", 0)),
+        "held": str(len(held)),
+        "held-rows": json.dumps([_held_row(r) for r in held[:HELD_NAMED]],
+                                ensure_ascii=False, separators=(",", ":")),
+        "verdict": str(verdict.get("movement") or ""),
+        # One line: $GITHUB_OUTPUT takes `key=value` a line.
+        "headline": " ".join(str(verdict.get("headline") or "").split()),
+        "window-delta-ms": "" if delta is None else str(delta),
+        # Whether that move holds, as a row's does (#532); empty where the
+        # runs could not say: too few, or a report without per-run windows.
+        "window-holds": "" if holds is None else str(bool(holds)).lower(),
+        "comparable": "true" if cmp.get("comparable", True) else "false",
+        "warnings": ",".join(dict.fromkeys(str(w.get("id")) for w in cmp.get("warnings") or [])),
+        "unlike": ",".join(unlike),
+    }
+
+
+def _held_row(r: dict[str, Any]) -> dict[str, Any]:
+    shift = r.get("shift") or {}
+    row = {"detector": r.get("detector"), "location": r.get("location")}
+    if r.get("detail") is not None:
+        row["detail"] = r["detail"]
+    # The floor the interval cleared to hold (#506): what the two ends are
+    # read against, absent from a comparison that held its rows against zero.
+    floor = {"floor_ms": shift["floor_ms"]} if "floor_ms" in shift else {}
+    return {**row, "delta_ms": r.get("delta_ms"), "low_ms": shift.get("low_ms"),
+            "high_ms": shift.get("high_ms"), **floor, "on_main": bool(r.get("on_main"))}
+
+
+# Every output of the compare step, empty: there was no comparison.
+NOTHING = dict.fromkeys(["baseline", "comparison", "moved", "appeared", "vanished", "held",
+                         "held-rows", "verdict", "headline", "window-delta-ms", "window-holds",
+                         "comparable", "warnings", "unlike"], "")
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
     out = Path(args.out)
     baseline = Path(args.baseline) if args.baseline else None
     if baseline is None or not baseline.is_file():
         if baseline is not None:
             warn(f"the baseline `{baseline}` is not a file; nothing to compare against")
-        output(baseline="", comparison="", moved="", appeared="", vanished="", failed="")
+        output(**NOTHING, failed="")
         return 0
     # Beside the report, under a name that reads well in the comparison's
     # header, and kept in the artifact: the comparison can be made again from
@@ -298,23 +368,24 @@ def cmd_compare(args: argparse.Namespace) -> int:
     kept.parent.mkdir(parents=True, exist_ok=True)
     if baseline.resolve() != kept.resolve():
         shutil.copyfile(baseline, kept)
+    # `--plain` keeps the plain reading in comparison.json, where the verdict
+    # is, and prints it to the log in place of the table, which the summary
+    # and the artifact still carry.
     done = subprocess.run([args.echolot, "compare", "baseline/report.json", "report.json",
-                           "-c", str(Path(args.config).resolve()), "-o", str(out.resolve())],
+                           "-c", str(Path(args.config).resolve()), "-o", str(out.resolve()),
+                           "--plain"],
                           cwd=out, check=False)
     comparison = out / "comparison.json"
     if done.returncode != 0 or not comparison.is_file():
         warn(f"`echolot compare` exited {done.returncode}; the report is kept, "
              f"without a comparison")
-        output(baseline="", comparison="", moved="", appeared="", vanished="",
-               failed=f"`echolot compare` exited {done.returncode}")
+        output(**NOTHING, failed=f"`echolot compare` exited {done.returncode}")
         return 0
     # `moved` is the rows that grew or shrank. One that appeared, a new block
     # of the main thread, is counted apart, and a workflow reading `moved`
     # alone would see no change.
-    summary = json.loads(comparison.read_text(encoding="utf-8"))["summary"]
-    output(baseline=str(kept), comparison=str(comparison), moved=str(summary["moved"]),
-           appeared=str(summary.get("appeared", 0)), vanished=str(summary.get("vanished", 0)),
-           failed="")
+    cmp = json.loads(comparison.read_text(encoding="utf-8"))
+    output(**{**outputs_of(cmp), "baseline": str(kept), "comparison": str(comparison)}, failed="")
     return 0
 
 
@@ -335,7 +406,8 @@ def page(out: Path, *, artifact: str, branch: str, note: str, run: str,
                   else "the report it was given")
         head += [f"Compared with {source}. `compare` reports and never fails "
                  f"the job; whether the build got slower is the benchmark's "
-                 f"answer.", "", comparison.read_text(encoding="utf-8").strip(), ""]
+                 f"answer.", "", *_verdict(out),
+                 comparison.read_text(encoding="utf-8").strip(), ""]
         if whole and report.is_file():
             head += ["<details>", "<summary>The report</summary>", "",
                      report.read_text(encoding="utf-8").strip(), "", "</details>", ""]
@@ -354,6 +426,23 @@ def page(out: Path, *, artifact: str, branch: str, note: str, run: str,
     if whole and report.is_file():
         head += [report.read_text(encoding="utf-8").strip(), ""]
     return "\n".join(head)
+
+
+def _verdict(out: Path) -> list[str]:
+    """Above the table, what its header does not say: the verdict, and how
+    many of the rows that moved hold. Read from comparison.json, as the
+    outputs are."""
+    try:
+        cmp = json.loads((out / "comparison.json").read_text(encoding="utf-8"))
+        got = outputs_of(cmp)
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    lines = []
+    if got["headline"]:
+        text = ((cmp.get("plain") or {}).get("verdict") or {}).get("text") or ""
+        lines += [f"**{got['headline']}.** {text}".rstrip(), ""]
+    return [*lines, f"Of the {got['moved']} row(s) that moved past the noise floor, "
+                    f"**{got['held']}** hold.", ""]
 
 
 def cmd_summary(args: argparse.Namespace) -> int:
@@ -422,6 +511,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True)
     p.add_argument("--traces", required=True)
     p.add_argument("--scenario", default="")
+    p.add_argument("--test", default="")
     p.add_argument("--root", default=os.environ.get("GITHUB_WORKSPACE", "."))
     p.set_defaults(func=cmd_analyze)
 

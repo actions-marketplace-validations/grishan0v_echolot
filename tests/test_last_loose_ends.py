@@ -145,6 +145,7 @@ def _did_not_run(line: str) -> None:
 
 
 @needs_a_pin
+@pytest.mark.self_check  # the real one, which stops before its first check
 def test_init_without_trace_processor_says_the_self_check_did_not_run(
         project, monkeypatch, tmp_path):
     """The pin is not here and cannot be downloaded: nothing was checked."""
@@ -157,6 +158,7 @@ def test_init_without_trace_processor_says_the_self_check_did_not_run(
     _did_not_run(line)
 
 
+@pytest.mark.self_check  # the real one, which stops before its first check
 def test_init_on_a_binary_that_is_not_there_says_the_self_check_did_not_run(
         project, tmp_path):
     """`--tp-binary` pointing at nothing: the self-check could not start."""
@@ -193,7 +195,7 @@ def test_init_keeps_failed_for_a_self_check_that_ran_and_failed(project, monkeyp
 # --- the hunt line: no promise the config will not keep ---------------------
 
 @pytest.mark.parametrize("config,promised", [
-    (None, True),
+    (None, False),
     (CONFIG, True),
     (BROKEN, False),
 ], ids=["no-config", "a-config-that-loads", "a-config-that-does-not-load"])
@@ -202,13 +204,15 @@ def test_the_hunt_line_promises_only_what_hunt_does(project, config, promised):
     if config is not None:
         (project / "echolot.yml").write_text(config, encoding="utf-8")
     code, out, _ = run()
-    assert code == 0, out
+    # A config that does not load ends `echolot` with exit 2 (#1248).
+    assert code == (2 if config is BROKEN else 0), out
     line = next(ln for ln in out.splitlines() if ln.startswith("hunt"))
     check("no investigation is open", "none open" in line, line)
     says_it_opens = "the next hunt opens one" in line
     check("the promise is there or not", says_it_opens == promised, line)
     if not promised:
-        check("and the line says what it waits on", "once echolot.yml loads" in line, line)
+        waits = "once the project has an echolot.yml" if config is None else "once echolot.yml loads"
+        check("and the line says what it waits on", waits in line, line)
 
     code, _, err = run("hunt", "cold start 3s → 7s")
     opened = code == 0 and hunt_mod.load(project) is not None

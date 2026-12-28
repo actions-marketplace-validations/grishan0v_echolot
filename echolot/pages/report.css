@@ -1,0 +1,137 @@
+/* The report: the launch and the time limit at the top, the overview of the
+   checks, a check's figure and its largest rows, and the room above the
+   technical report. What it shares with the answer and the comparison is in
+   tiles.css. Every gap is a step of the scale in base.css (4 · 8 · 12 · 16 ·
+   24 · 32); what explains a card waits under its Details, at the card's foot. */
+
+/* the top: the launch, two thirds; the time limit, a third */
+/* the head's reason Dig deeper is off keeps its place once a tick hides it, so the line's wrap moves no tile */
+#agent-head-why[hidden] { display: inline !important; visibility: hidden; }
+/* each tile of the top as tall as what it holds: none is stretched to its neighbour's height */
+.hero { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--s5); align-items: start; }
+/* the checks follow the top with no heading between: the cards' own gap */
+.hero + .checks { margin-top: var(--s5); }
+.launch { grid-column: span 2; }
+.launch:only-child { grid-column: 1 / -1; }
+/* the time limit keeps its own height: a served page's field fills it, a page on disk has less to say than the launch */
+.lim-tile { align-self: start; }
+.warn { flex-direction: row; align-items: flex-start; gap: var(--s3); margin-bottom: var(--s5); }
+.warn p + p { margin-top: var(--s2); }
+/* a package's or a file's name is one word, often longer than a phone's line */
+.warn p { overflow-wrap: anywhere; }
+.links { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
+.links-k { font-size: var(--t-sm); color: var(--ink2); }
+
+.runs { display: grid; gap: var(--s2); }
+.cal { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: var(--s2); }
+.cl { min-height: 64px; border-radius: var(--r-m); background: var(--cell); padding: var(--s3); display: flex; flex-direction: column;
+  justify-content: space-between; gap: var(--s1); font-size: var(--t-xs); color: var(--ink2); }
+.cl b { font-weight: 500; color: var(--ink); font-size: var(--t-sm); }
+.cl.md b { font-size: var(--t-xl); font-weight: 400; line-height: 1.15; }
+.runs-k { font-size: var(--t-xs); color: var(--ink2); max-width: 40ch; }
+
+/* The well keeps to its tile: the bar shrinks to it rather than widening it to its labels. */
+.mt { grid-template-columns: minmax(0, 1fr); }
+.mt-t { font-weight: 500; }
+.seg { display: flex; gap: var(--s1); height: 40px; }
+.seg i { display: flex; align-items: center; min-width: 6px; border-radius: var(--r-m); padding: 0 var(--s3); overflow: hidden; white-space: nowrap;
+  font-style: normal; font-size: var(--t-sm); font-weight: 500; line-height: 1; }
+/* A segment whose label does not fit it whole: the label is there, and not drawn (`base.js` measures where it fits). */
+.seg .s-small { padding: 0; font-size: 0; }
+/* A segment's word is drawn only in a theme where it reads on its ground at 4.5:1 (`report_page._main_thread`): in the
+   other, the key and the tip name the state. */
+:root[data-theme="light"] .seg .s-mute-light, :root[data-theme="dark"] .seg .s-mute-dark { font-size: 0; padding: 0; }
+@media (prefers-color-scheme: light) { :root:not([data-theme="dark"]) .seg .s-mute-light { font-size: 0; padding: 0; } }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .seg .s-mute-dark { font-size: 0; padding: 0; } }
+/* The start page's scale for the four states (`base.css`, `--st-*`). */
+.s-on { background: var(--st-on); color: var(--st-on-t); }
+.s-sleep { background: var(--st-sleep); color: var(--st-sleep-t); }
+.s-wait { background: var(--st-wait); color: var(--st-wait-t); }
+.s-kernel { background: var(--st-kernel); color: var(--st-kernel-t); }
+.seg-k { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s5); font-size: var(--t-sm); color: var(--ink2); }
+.seg-k li { display: inline-flex; align-items: center; gap: var(--s2); }
+.seg-k b { color: var(--ink); font-weight: 500; }
+
+/* no limit set: a sentence, not a figure */
+.lim-none { font-size: var(--t-md); line-height: 1.4; }
+.lim-draw { display: grid; gap: var(--s1); }
+.lim-bar { position: relative; height: 12px; border-radius: var(--r-o); background: var(--line); box-shadow: var(--sunk); margin: var(--s2) 0; }
+.lim-bar i { position: absolute; inset: 0 auto 0 0; border-radius: var(--r-o); background: var(--tint); }
+.lim-bar b { position: absolute; top: -6px; bottom: -6px; width: 2px; margin-left: -1px; background: var(--ink); border-radius: 2px; }
+/* the limit's label above the bar, the launch's under it: a line each, so the two never meet */
+.lim-k { position: relative; height: 18px; font-size: var(--t-xs); color: var(--ink2); }
+.lim-k span { position: absolute; top: 0; white-space: nowrap; }
+.lim-k .end { transform: translateX(-100%); }
+
+.dots { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: var(--s2); }
+.dots a { position: relative; aspect-ratio: 1; border-radius: var(--r-m); background: var(--tint-soft); box-shadow: inset 0 0 0 1.5px var(--tint); }
+.dots a.lv-red, .dots a.lv-yellow, .dots a.lv-green { background: var(--tint-fill); box-shadow: var(--sh-sq); }
+/* a square can send a faint ring as it lands: a filled square's in its fill, a grey square's in its ring's grey */
+.dots a::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: 0 0 0 1.5px var(--tint); opacity: 0; pointer-events: none; }
+.dots a:is(.lv-red, .lv-yellow, .lv-green)::after { box-shadow: 0 0 0 1.5px var(--tint-fill); }
+.runs-c { display: inline-flex; align-items: center; min-height: var(--h-p); padding: 0 var(--s2); border-radius: var(--r-o); background: var(--cell);
+  color: var(--ink2); font-size: var(--t-sm); font-weight: 500; white-space: nowrap; }
+.mb { display: grid; gap: var(--s3); }
+.mb-r { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--s1) var(--s3); align-items: baseline; }
+.mb-n { font-family: var(--mono); font-size: var(--t-xs); font-weight: 500; line-height: 1.35; overflow-wrap: anywhere; }
+/* a row named in words, not by the name the trace gives it: the main thread */
+.mb-n.mb-w { font-family: inherit; font-size: var(--t-sm); }
+.mb-v { font-size: var(--t-sm); color: var(--ink2); white-space: nowrap; }
+.mb-t { grid-column: 1 / -1; position: relative; height: 8px; border-radius: var(--r-o); background: var(--tint-soft); box-shadow: var(--sunk); }
+.mb-t i { position: absolute; inset: 0 auto 0 0; min-width: 8px; border-radius: var(--r-o); background: var(--tint); }
+.mb-more { font-size: var(--t-sm); color: var(--ink2); }
+
+/* The arrival of the report (`base.css`, "Motion"): the launches' cells come in one after another, the main thread's time is
+   drawn from the left, the limit's mark comes first and the launch grows past it, the squares land one after
+   another, each with a faint ring, and a check's largest rows grow. Each of these keeps its resting transform or clip
+   all the time, so the start and the end of its animation lay nothing out. The launch time in the head rolls up to its
+   value (`base.js`). */
+.dots a, .dots a::after, .lim-bar b { transform: scale(1); }
+.mb-t i, .lim-bar i { clip-path: inset(0 round 99px); }
+.seg { clip-path: inset(-6px round 10px); }
+@media (prefers-reduced-motion: no-preference) {
+  .arrive [data-arrive] .cl { animation: m-fade var(--d) var(--ease) backwards; animation-delay: 180ms; }
+  .arrive [data-arrive] .cl:nth-child(2) { animation-delay: 220ms; }
+  .arrive [data-arrive] .cl:nth-child(3) { animation-delay: 260ms; }
+  .arrive [data-arrive] .seg { animation: m-wipe var(--d) var(--ease) backwards; animation-delay: 240ms; }
+  .arrive [data-arrive] .seg-k { animation: m-fade var(--d) var(--ease) backwards; animation-delay: 400ms; }
+  .arrive [data-arrive] .lim-bar b { animation: m-mark var(--d) var(--ease) backwards; animation-delay: 160ms; }
+  .arrive [data-arrive] .lim-bar i { animation: m-grow var(--d) var(--ease) backwards; animation-delay: 220ms; }
+  .arrive [data-arrive] .lim-k { animation: m-fade var(--d) var(--ease) backwards; animation-delay: 420ms; }
+  .arrive [data-arrive] .dots a { animation: m-land var(--d) var(--ease) backwards; animation-delay: calc(200ms + var(--n, 0) * 14ms); }
+  .arrive [data-arrive] .dots a::after { animation: m-echo-sq 380ms var(--ease) backwards; animation-delay: calc(240ms + var(--n, 0) * 14ms); }
+  /* squares the first screen does not hold land the first time they come into view, once */
+  .arrive [data-arrive] .dots.m-later a, .arrive [data-arrive] .dots.m-later a::after { animation: none; }
+  .mo .dots.m-land a { animation: m-land var(--d) var(--ease) backwards; animation-delay: calc(var(--n, 0) * 14ms); }
+  .mo .dots.m-land a::after { animation: m-echo-sq 380ms var(--ease) backwards; animation-delay: calc(40ms + var(--n, 0) * 14ms); }
+  .arrive [data-arrive] .mb-t i { animation: m-grow var(--d) var(--ease) backwards;
+    animation-delay: calc(min(var(--i, 0) * 40ms, 200ms) + 110ms + var(--r, 0ms)); }
+  .arrive [data-arrive] .mb-r:nth-child(2) { --r: 40ms; }
+  .arrive [data-arrive] .mb-r:nth-child(3) { --r: 80ms; }
+  /* the head's launch time waits for its roll; if the script never comes, it shows at 0.9 s all the same */
+  .arrive .pg-num:not(.odo) { animation: m-hold 1ms 900ms backwards; }
+  .mo .dots a { transition: transform var(--d-fast) var(--ease); }
+  .mo .dots a:hover { transform: scale(1.1); }
+}
+
+/* the technical report, at the end */
+.tech-wrap { margin-top: var(--s5); }
+
+/* the widths */
+@media (max-width: 1099px) {
+  .hero { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .launch, .lim-tile { grid-column: 1 / -1; }
+}
+@media (max-width: 699px) {
+  .hero { grid-template-columns: minmax(0, 1fr); }
+  /* at a phone's width the states' names are left to the key under the bar, which has each of them whole */
+  .seg i { font-size: 0; padding: 0; }
+  .launch .t-head { flex-wrap: wrap; }
+  .launch .t-head > div { flex: 1 1 calc(100% - 50px); }
+  .launch .t-head .links { margin-left: calc(38px + var(--s3)); }
+}
+
+/* a check the last comparison found worse: what it is worse than, leading to the comparison */
+.c-since { margin: calc(-1 * var(--s1)) 0 0; }
+.since { text-decoration: none; }
+a.since:hover { box-shadow: inset 0 0 0 999px var(--wash); }

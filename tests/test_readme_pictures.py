@@ -4,10 +4,14 @@
 The README's tables are pictures drawn by docs/assets/render.py: the
 detectors' table from each detector's `@title`, the questions from the
 script's own list. These checks draw every picture again and compare, so a
-committed file cannot drift from its source unnoticed, and they hold the
-README to the way it shows them: a wide picture and a narrow one, each
-following the page's theme from inside, and the words of each table in its
-alt text.
+committed file cannot drift from its source unnoticed, and they hold each
+page that shows one to the way it shows them: a wide picture and a narrow
+one, each following the page's theme from inside, a one-sentence alt text,
+and the words of each table folded under it. The detectors' table is in the
+README; the one of what to type in the agent moved to docs/agent-layer.md,
+beside the plugin's install, when the README became a walk through the page
+in the browser (#1393). The README's screenshots of that page are files
+in docs/assets too, held here to being there.
 """
 from __future__ import annotations
 
@@ -34,13 +38,61 @@ def _readme() -> str:
 
 
 def test_the_committed_pictures_are_what_the_script_draws():
-    drawn = _render().pictures()
-    stale = sorted(name for name, body in drawn.items()
-                   if not (ASSETS / name).is_file()
-                   or (ASSETS / name).read_text(encoding="utf-8") != body)
-    assert not stale, (
-        f"out of date: {stale} — run `python docs/assets/render.py` and commit "
-        f"what it writes")
+    render = _render()
+    default, langs = render._load_languages()
+    for code, info in langs.items():
+        if code != default and "tables" not in info:
+            continue
+        out_dir = ASSETS if code == default else ASSETS / code
+        drawn = render.pictures(code)
+        stale = sorted(name for name, body in drawn.items()
+                       if not (out_dir / name).is_file()
+                       or (out_dir / name).read_text(encoding="utf-8") != body)
+        assert not stale, (
+            f"out of date ({code}): {stale} — run `python docs/assets/render.py` and commit "
+            f"what it writes")
+
+
+def _showing(render, code: str):
+    """Each page that shows a table in `code`, and its text."""
+    for page in sorted(set(render.SHOWN_IN.values())):
+        yield page, render.page_path(code, page).read_text(encoding="utf-8")
+
+
+def test_translated_pages_use_their_pictures_and_words():
+    render = _render()
+    default, langs = render._load_languages()
+    for code, info in langs.items():
+        if code == default or "tables" not in info:
+            continue
+        prefix = f"{RAW}docs/assets/{code}/"
+        for page, text in _showing(render, code):
+            assert render.with_words(text, lang=code, page=page) == text, (
+                f"{code} {page}: the tables' words are out of date — "
+                f"run `python docs/assets/render.py`"
+            )
+            assert "prefers-color-scheme" not in text
+            assert "#gh-dark-mode-only" not in text and "#gh-light-mode-only" not in text
+            for name in render.shown_on(page):
+                assert re.search(
+                    r'<source media="\(max-width: 767px\)" srcset="'
+                    + re.escape(f"{prefix}{name}-narrow.svg") + '"',
+                    text,
+                ), (code, page, name)
+                assert re.search(
+                    r'<img [^>]*src="' + re.escape(f"{prefix}{name}-wide.svg") + '"',
+                    text,
+                ), (code, page, name)
+            named = re.findall(re.escape(RAW) + r'([^"\s)]+)', text)
+            missing = sorted(p for p in named if not (ROOT / p).is_file())
+            assert not missing, f"{code} {page} names missing files: {missing}"
+
+
+def test_every_table_is_shown_on_one_page():
+    """A table drawn and shown nowhere is one the docs lost."""
+    render = _render()
+    assert set(render.SHOWN_IN) == set(render.tables()), render.SHOWN_IN
+    assert "detectors" in render.shown_on("README"), render.SHOWN_IN
 
 
 def test_nothing_in_the_folder_is_left_over_from_an_older_script():
@@ -76,12 +128,33 @@ def test_every_table_is_shown_in_its_two_versions():
     """Wide as the <img>, which is what PyPI keeps; narrow as the <source>
     a phone gets on GitHub. A file drawn and never shown is a table the
     README lost."""
-    readme = _readme()
-    for name in _render().tables():
-        assert re.search(r'<source media="\(max-width: 767px\)" srcset="'
-                         + re.escape(f"{RAW}docs/assets/{name}-narrow.svg") + '"', readme), name
-        assert re.search(r'<img [^>]*src="' + re.escape(f"{RAW}docs/assets/{name}-wide.svg") + '"',
-                         readme), name
+    render = _render()
+    for page, text in _showing(render, "en"):
+        for name in render.shown_on(page):
+            assert re.search(r'<source media="\(max-width: 767px\)" srcset="'
+                             + re.escape(f"{RAW}docs/assets/{name}-narrow.svg") + '"', text), name
+            assert re.search(r'<img [^>]*src="'
+                             + re.escape(f"{RAW}docs/assets/{name}-wide.svg") + '"', text), name
+
+
+def test_the_readme_shows_its_walk_through_the_page():
+    """Six screenshots of `echolot ui`, one a step, each a file in the tree,
+    in English here and in Russian in README.ru.md (#1393)."""
+    render = _render()
+    default, langs = render._load_languages()
+    for code, info in langs.items():
+        readme = (ROOT / info["readme"]).read_text(encoding="utf-8")
+        prefix = f"{RAW}docs/assets/" + ("" if code == default else f"{code}/")
+        shots = re.findall(r'<img alt="([^"]+)" src="' + re.escape(prefix) + r'(ui-[a-z-]+\.png)"',
+                           readme)
+        assert [name for _, name in shots] == [
+            "ui-dash-ready.png", "ui-dash-setup.png", "ui-dash-check.png", "ui-dash-report.png",
+            "ui-dash-compare.png", "ui-dash-dig.png"], (info["readme"], shots)
+        for said, name in shots:
+            assert said.endswith(".") and len(said) <= 120, (info["readme"], said)
+            path = ASSETS / ("" if code == default else code) / name
+            assert path.is_file(), path
+            assert path.stat().st_size < 400 * 1024, (path, path.stat().st_size)
 
 
 def test_no_picture_is_chosen_by_the_system_theme():
@@ -96,23 +169,39 @@ def test_no_picture_is_chosen_by_the_system_theme():
         "PyPI shows both pictures of a #gh-*-mode-only pair")
 
 
-def test_each_table_says_its_words_in_its_alt_text():
+def test_each_table_says_its_words_under_it():
     """A screen reader, a search and a page with its images off get the
-    table in words. render.py writes them; this fails when the README's
-    copy is not what it would write."""
+    table in words, folded under the picture. render.py writes them; this
+    fails when a page's copy is not what it would write."""
     render = _render()
-    readme = _readme()
-    assert render.with_alts(readme) == readme, (
-        "the tables' alt text is out of date — run `python docs/assets/render.py`")
-    for words in ("/echolot why is cold start slow",
-                  "main_thread_block: Where the main thread spent its time."):
-        assert words in readme, words
+    shown = dict(_showing(render, "en"))
+    for page, text in shown.items():
+        assert render.with_words(text, page=page) == text, (
+            f"{page}: the tables' words are out of date — run `python docs/assets/render.py`")
+    assert "`/echolot why is cold start slow`" in shown[render.SHOWN_IN["ask"]]
+    assert ("- `main_thread_block`: Where the main thread spent its time\n"
+            in shown[render.SHOWN_IN["detectors"]])
+
+
+@pytest.mark.parametrize("lang", ["en", "ru"])
+def test_a_tables_alt_text_is_one_sentence(lang):
+    """The alt text was the whole table: 966 characters for the detectors,
+    which a screen reader says in one breath with no way to skip a row, and
+    which reads as a wall of text wherever the alt is shown. It names the
+    table; the rows are the text under the picture (#411)."""
+    render = _render()
+    alts = [said for _, text in _showing(render, lang)
+            for said in re.findall(r'<img alt="([^"]*)" src="[^"]*/(?:ask|detectors)-wide\.svg"',
+                                   text)]
+    assert len(alts) == len(render.tables(lang)), alts
+    for said in alts:
+        assert len(said) <= 100 and said.count(".") == 1 and said.endswith("."), said
 
 
 def test_the_detectors_table_is_every_detector_by_its_title():
     """The table's words are the detectors' own: the title its section has in
     the report, for every file in echolot/sql/detectors/."""
-    from echolot.main import DETECTOR_DIR
+    from echolot.analyze import DETECTOR_DIR
     from echolot.tp import load_detectors
 
     drawn = _render().pictures()["detectors-wide.svg"]
@@ -168,8 +257,9 @@ def test_the_preview_is_the_readme(theme, phone):
     page = _render().preview_page(theme, phone)
     assert "Turns a huge Android trace into 20 rows of facts" in page
     assert RAW not in page, "a picture still read from GitHub"
-    assert 'src="assets/ask-wide.svg"' in page
-    narrow = re.search(r'<source media="([^"]+)" srcset="assets/ask-narrow\.svg"', page)
+    assert 'src="assets/detectors-wide.svg"' in page
+    assert 'src="assets/ui-dash-ready.png"' in page
+    narrow = re.search(r'<source media="([^"]+)" srcset="assets/detectors-narrow\.svg"', page)
     assert narrow.group(1) == ("all" if phone else "not all")
     assert f":root{{color-scheme:{theme}}}" in page
 

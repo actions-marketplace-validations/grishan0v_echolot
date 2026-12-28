@@ -4,8 +4,32 @@
 --       here, and the platform traces neither. What has a name is what
 --       libraries write themselves; the rest is one row that says how much
 --       nobody named.
--- @param: min_stretch_ms = 80
+-- @needs: atrace:am, process_start
+-- @param: min_stretch_ms = 80 ms — how long the stretch from the end of
+--       makeApplication to the end of bindApplication has to be for any of
+--       its rows to be reported. One bar for the whole result, not per row
+-- @fires: stretch_ms >= {{min_stretch_ms}}
 -- @identity: location
+-- @calls: count
+-- @column: location — a section in the stretch by its name, an androidx.startup
+--       Initializer opened out of `Startup`; `class initialization (ART)` for
+--       ART's section per class; `(no section)` for the time no section holds
+-- @column: count — occurrences of that section in the stretch
+-- @column: self_ms — its time less the sections inside it; on the
+--       `(no section)` row, the stretch less every section in it
+-- @column: total_ms — its time with the sections inside it
+-- @column: max_ms — its longest occurrence
+-- @column: detail — what the row is: an Initializer, one run inside another,
+--       ART's classes, a section under bindApplication; on `(no section)`,
+--       what runs there and writes nothing
+-- @column: stretch_ms — the longest stretch from `makeApplication` to the
+--       end of `bindApplication` in the window, the same on every row:
+--       what `min_stretch_ms` is held against
+-- @plain_title: What runs before the first screen is created
+-- @plain_why: Libraries and the app's own setup code run before anything can
+--       be shown, so the time they take is added to the time until the first
+--       screen.
+-- @plain_clean: Nothing took long before the first screen was created.
 --
 -- ## The stretch
 --
@@ -28,9 +52,10 @@
 --                      or `Ll71;` once a release build is obfuscated
 --   the platform       binder transactions, lock contention, resources
 --
--- A row per name, with `Startup` opened into its Initializers, because the
--- Initializer is what somebody can move or defer and `Startup` is only the
--- library's own wrapper. ART's classes fold into one row, told by their
+-- A row per name, with `Startup` opened into its Initializers at every
+-- depth, because the Initializer is what somebody can move or defer and
+-- `Startup` is only the library's own wrapper. One that runs inside another
+-- is a row of its own, and the other's self time leaves it out. ART's classes fold into one row, told by their
 -- shape — `L`, no space, `;` — since an obfuscated name has no package to
 -- go by. One cold start wrote 4,758 of them into this stretch, 331 ms
 -- together, and a row each would bury everything else. A name another
@@ -55,7 +80,20 @@
 -- On a healthy cold start the stretch took 49 to 53 ms, so the default sits
 -- above that: a silent detector means the providers and `Application.onCreate`
 -- together were short.
+--
+-- It gates the whole result, so it is a column of every row, `stretch_ms`,
+-- and the predicate holds it (#832): every section is measured whatever the
+-- stretch. A repeat whose stretch came out at 75 ms once returned no row and
+-- read as one where nothing ran: a set said "2/5", its medians were the two
+-- longest repeats', and `compare` padded the rest with zeros (#707).
 
+-- The steps that find the stretch and what has a name in it are written
+-- down once, as three tables of this detector's own, and both the rows below
+-- and the time they stand for (`@intervals`) are read from them (#490).
+--
+-- The stretch of each `bindApplication`: from the end of its
+-- `makeApplication`, or from its start where there is none, to its end.
+CREATE OR REPLACE PERFETTO TABLE _det_app_init_stretch AS
 WITH bind AS (
     SELECT s.slice_id, s.ts, s.ts + s.dur AS te
     FROM _slice_win s
@@ -64,62 +102,120 @@ WITH bind AS (
       AND s.dur > 0
 ),
 kid AS (
-    SELECT b.slice_id AS bind_id, s.slice_id, s.name, s.ts, s.dur
+    SELECT b.slice_id AS bind_id, s.name, s.ts, s.dur
     FROM _slice_win s
     JOIN slice raw ON raw.id = s.slice_id
     JOIN bind b    ON raw.parent_id = b.slice_id
+)
+SELECT b.slice_id AS bind_id,
+       COALESCE((SELECT MAX(k.ts + k.dur) FROM kid k
+                 WHERE k.bind_id = b.slice_id
+                   AND k.name = 'makeApplication'), b.ts) AS ts,
+       b.te,
+       EXISTS (SELECT 1 FROM kid k
+               WHERE k.bind_id = b.slice_id
+                 AND k.name = 'makeApplication') AS made
+FROM bind b;
+
+-- `bindApplication`'s own sections inside the stretch.
+CREATE OR REPLACE PERFETTO TABLE _det_app_init_inside AS
+SELECT t.bind_id, s.slice_id, s.name, s.ts, s.dur
+FROM _slice_win s
+JOIN slice raw                 ON raw.id = s.slice_id
+JOIN _det_app_init_stretch t   ON raw.parent_id = t.bind_id
+WHERE s.ts >= t.ts;
+
+-- What has a name there, one line per section, under the row it belongs to.
+--
+-- What `Startup` holds, at every depth. An Initializer that another depends
+-- on runs inside the other's section: androidx.startup opens the dependent's
+-- section, initializes what it depends on, then creates it. Taken from
+-- `Startup`'s children alone, such an Initializer had no row wherever it was
+-- nested, and its time was its parent's (#512). Below the first level a
+-- section of ART's or of another detector stays where it is, in its
+-- parent's own time; neither is descended into.
+--
+-- Only a name shaped like an Initializer's is one. androidx.startup writes
+-- the class's simple name, so a name with a space, `#`, `(` or `:` is the
+-- platform's, written while the Initializer ran: a vsync request
+-- (`Choreographer#scheduleVsyncLocked`), a lock wait (`Lock contention on
+-- ClassLinker classes lock (owner tid: …)`), a binder call or an inflate.
+-- Taken as Initializers, they were rows that said "an androidx.startup
+-- Initializer" or "run inside ProfileInstallerInitializer" (#708). They stay
+-- in the time of the Initializer they ran in, as ART's sections do; under
+-- `Startup` itself, in the stretch's.
+CREATE OR REPLACE PERFETTO TABLE _det_app_init AS
+WITH RECURSIVE startup (slice_id, up, name, ts, dur, parent) AS (
+    SELECT s.slice_id, NULL, s.name, s.ts, s.dur, NULL
+    FROM _slice_win s
+    JOIN slice raw                ON raw.id = s.slice_id
+    JOIN _det_app_init_inside i   ON raw.parent_id = i.slice_id
+    WHERE i.name = 'Startup'
+      AND (s.name NOT GLOB '*[ #(:]*'
+           OR (s.name GLOB 'L*;' AND s.name NOT GLOB '* *')
+           OR s.name GLOB 'VerifyClass *')
+
+    UNION ALL
+
+    SELECT s.slice_id, t.slice_id, s.name, s.ts, s.dur, t.name
+    FROM startup t
+    JOIN slice raw    ON raw.parent_id = t.slice_id
+    JOIN _slice_win s ON s.slice_id = raw.id
+    WHERE NOT ((t.name GLOB 'L*;' AND t.name NOT GLOB '* *')
+               OR t.name GLOB 'VerifyClass *')
+      AND t.name NOT IN (SELECT name FROM _claimed_name)
+      AND NOT ((s.name GLOB 'L*;' AND s.name NOT GLOB '* *')
+               OR s.name GLOB 'VerifyClass *')
+      AND s.name NOT IN (SELECT name FROM _claimed_name)
+      AND s.name NOT GLOB '*[ #(:]*'
 ),
-stretch AS (
-    SELECT b.slice_id AS bind_id,
-           COALESCE((SELECT MAX(k.ts + k.dur) FROM kid k
-                     WHERE k.bind_id = b.slice_id
-                       AND k.name = 'makeApplication'), b.ts) AS ts,
-           b.te,
-           EXISTS (SELECT 1 FROM kid k
-                   WHERE k.bind_id = b.slice_id
-                     AND k.name = 'makeApplication') AS made
-    FROM bind b
-),
-inside AS (
-    SELECT k.*
-    FROM kid k
-    JOIN stretch t ON t.bind_id = k.bind_id
-    WHERE k.ts >= t.ts
-),
+-- Self time is a section less the sections below it that are rows here: an
+-- Initializer's own work, apart from the ones it waited for.
 candidate AS (
-    SELECT i.name, i.dur, 0 AS initializer
-    FROM inside i
+    SELECT i.name, i.ts, i.dur, i.dur AS self, 0 AS initializer, NULL AS parent
+    FROM _det_app_init_inside i
     WHERE i.name != 'Startup'
 
     UNION ALL
 
-    SELECT s.name, s.dur, 1
-    FROM _slice_win s
-    JOIN slice raw ON raw.id = s.slice_id
-    JOIN inside i  ON raw.parent_id = i.slice_id
-    WHERE i.name = 'Startup'
-),
-named AS (
-    SELECT CASE WHEN (c.name GLOB 'L*;' AND c.name NOT GLOB '* *')
-                  OR c.name GLOB 'VerifyClass *'
-                THEN 'class initialization (ART)'
-                ELSE c.name
-           END AS location,
-           c.dur,
-           CASE WHEN (c.name GLOB 'L*;' AND c.name NOT GLOB '* *')
-                  OR c.name GLOB 'VerifyClass *'
-                THEN 'ART writes a section for every class it initializes'
-                WHEN c.initializer
-                THEN 'an androidx.startup Initializer'
-                ELSE 'a section under bindApplication, after makeApplication'
-           END AS detail
-    FROM candidate c
-    WHERE c.name NOT IN (SELECT name FROM _claimed_name)
+    SELECT t.name, t.ts, t.dur,
+           t.dur - COALESCE((SELECT SUM(c.dur) FROM startup c
+                             WHERE c.up = t.slice_id), 0),
+           1, t.parent
+    FROM startup t
+)
+SELECT CASE WHEN (c.name GLOB 'L*;' AND c.name NOT GLOB '* *')
+              OR c.name GLOB 'VerifyClass *'
+            THEN 'class initialization (ART)'
+            -- Under the fold every detector groups by (#831).
+            ELSE COALESCE(f.family, c.name)
+       END AS location,
+       c.ts,
+       c.dur,
+       c.self,
+       CASE WHEN (c.name GLOB 'L*;' AND c.name NOT GLOB '* *')
+              OR c.name GLOB 'VerifyClass *'
+            THEN 'ART writes a section for every class it initializes'
+            WHEN c.initializer AND c.parent IS NOT NULL
+            THEN 'under androidx.startup, run inside ' || c.parent
+            WHEN c.initializer
+            THEN 'an androidx.startup Initializer'
+            ELSE 'a section under bindApplication, after makeApplication'
+       END AS detail
+FROM candidate c
+LEFT JOIN _name_family f ON f.name = c.name
+WHERE c.name NOT IN (SELECT name FROM _claimed_name);
+
+WITH named AS (
+    SELECT location, dur, self, detail
+    FROM _det_app_init
 
     UNION ALL
 
     SELECT '(no section)',
-           (t.te - t.ts) - COALESCE((SELECT SUM(i.dur) FROM inside i
+           (t.te - t.ts) - COALESCE((SELECT SUM(i.dur) FROM _det_app_init_inside i
+                                     WHERE i.bind_id = t.bind_id), 0),
+           (t.te - t.ts) - COALESCE((SELECT SUM(i.dur) FROM _det_app_init_inside i
                                      WHERE i.bind_id = t.bind_id), 0),
            CASE WHEN t.made
                 THEN 'no section holds it: ContentProviders and '
@@ -129,93 +225,55 @@ named AS (
                      || 'makeApplication: the stretch is all of '
                      || 'bindApplication, the platform''s part included'
            END
-    FROM stretch t
+    FROM _det_app_init_stretch t
 )
 SELECT
     location,
     COUNT(*)                          AS count,
+    ROUND(SUM(self) / 1e6, 2)         AS self_ms,
     ROUND(SUM(dur) / 1e6, 2)          AS total_ms,
     ROUND(MAX(dur) / 1e6, 2)          AS max_ms,
-    MAX(detail)                       AS detail
+    MAX(detail)                       AS detail,
+    -- The longest stretch of the trace, the same on every row: whether the
+    -- stretch is long enough to look into is a question about all of it.
+    ROUND((SELECT MAX(te - ts) FROM _det_app_init_stretch) / 1e6, 2)
+                                      AS stretch_ms
 FROM named
 WHERE dur > 0
-  AND (SELECT MAX(te - ts) FROM stretch) >= {{min_stretch_ms}} * 1000000
 GROUP BY location
-ORDER BY total_ms DESC
-LIMIT 20;
+ORDER BY self_ms DESC;
 
 -- @intervals
 --
 -- The rows' own time: the Initializers, the sections and ART's classes
--- whole, and for the row nobody named, the gaps between the sections in the
--- stretch. The steps that find the stretch are the ones above, repeated.
+-- whole, as the first query wrote them down, and for the row nobody named,
+-- the gaps between the sections in the stretch.
 
-WITH bind AS (
-    SELECT s.slice_id, s.ts, s.ts + s.dur AS te
-    FROM _slice_win s
-    WHERE s.is_main_thread = 1
-      AND s.name = 'bindApplication'
-      AND s.dur > 0
+WITH inside AS (
+    SELECT i.bind_id, i.ts, i.dur,
+           LAG(i.ts + i.dur) OVER (PARTITION BY i.bind_id ORDER BY i.ts) AS prev_end
+    FROM _det_app_init_inside i
 ),
-kid AS (
-    SELECT b.slice_id AS bind_id, s.slice_id, s.name, s.ts, s.dur
-    FROM _slice_win s
-    JOIN slice raw ON raw.id = s.slice_id
-    JOIN bind b    ON raw.parent_id = b.slice_id
-),
-stretch AS (
-    SELECT b.slice_id AS bind_id,
-           COALESCE((SELECT MAX(k.ts + k.dur) FROM kid k
-                     WHERE k.bind_id = b.slice_id
-                       AND k.name = 'makeApplication'), b.ts) AS ts,
-           b.te
-    FROM bind b
-),
-inside AS (
-    SELECT k.*,
-           LAG(k.ts + k.dur) OVER (PARTITION BY k.bind_id ORDER BY k.ts) AS prev_end
-    FROM kid k
-    JOIN stretch t ON t.bind_id = k.bind_id
-    WHERE k.ts >= t.ts
-),
-candidate AS (
-    SELECT i.name, i.ts, i.dur
+gaps AS (
+    SELECT COALESCE(i.prev_end, t.ts) AS ts,
+           i.ts - COALESCE(i.prev_end, t.ts) AS dur
     FROM inside i
-    WHERE i.name != 'Startup'
+    JOIN _det_app_init_stretch t ON t.bind_id = i.bind_id
 
     UNION ALL
 
-    SELECT s.name, s.ts, s.dur
-    FROM _slice_win s
-    JOIN slice raw ON raw.id = s.slice_id
-    JOIN inside i  ON raw.parent_id = i.slice_id
-    WHERE i.name = 'Startup'
-),
-pieces AS (
-    SELECT CASE WHEN (c.name GLOB 'L*;' AND c.name NOT GLOB '* *')
-                  OR c.name GLOB 'VerifyClass *'
-                THEN 'class initialization (ART)'
-                ELSE c.name
-           END AS location,
-           c.ts, c.dur
-    FROM candidate c
-    WHERE c.name NOT IN (SELECT name FROM _claimed_name)
-
-    UNION ALL
-
-    SELECT '(no section)', COALESCE(i.prev_end, t.ts),
-           i.ts - COALESCE(i.prev_end, t.ts)
-    FROM inside i
-    JOIN stretch t ON t.bind_id = i.bind_id
-
-    UNION ALL
-
-    SELECT '(no section)', COALESCE(MAX(i.ts + i.dur), t.ts),
+    SELECT COALESCE(MAX(i.ts + i.dur), t.ts),
            t.te - COALESCE(MAX(i.ts + i.dur), t.ts)
-    FROM stretch t
+    FROM _det_app_init_stretch t
     LEFT JOIN inside i ON i.bind_id = t.bind_id
     GROUP BY t.bind_id
 )
-SELECT p.ts, p.dur
-FROM pieces p
-WHERE p.location IN (SELECT location FROM _rows);
+SELECT ts, dur
+FROM _det_app_init
+WHERE location IN (SELECT location FROM _rows)
+
+UNION ALL
+
+SELECT ts, dur
+FROM gaps
+WHERE '(no section)' IN (SELECT location FROM _rows);
